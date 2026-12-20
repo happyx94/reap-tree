@@ -1,0 +1,95 @@
+{
+  "name": "reap-tree",
+  "version": "0.1.0",
+  "description": "Kill a process and all of its descendants, or list them. Zero dependencies. Drop-in replacement for tree-kill and ps-tree.",
+  "keywords": [
+    "tree-kill",
+    "ps-tree",
+    "kill",
+    "process",
+    "process-tree",
+    "children",
+    "descendants",
+    "pid",
+    "taskkill",
+    "sigterm",
+    "windows",
+    "alpine"
+  ],
+  "license": "Apache-2.0",
+  "author": "Lu Labs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/happyx94/reap-tree.git"
+  },
+  "homepage": "https://github.com/happyx94/reap-tree#readme",
+  "bugs": {
+    "url": "https://github.com/happyx94/reap-tree/issues"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./compat/tree-kill": {
+      "import": {
+        "types": "./dist/esm/compat/tree-kill.d.ts",
+        "default": "./dist/esm/compat/tree-kill.js"
+      },
+      "require": {
+        "types": "./compat/tree-kill.d.cts",
+        "default": "./compat/tree-kill.cjs"
+      }
+    },
+    "./compat/ps-tree": {
+      "import": {
+        "types": "./dist/esm/compat/ps-tree.d.ts",
+        "default": "./dist/esm/compat/ps-tree.js"
+      },
+      "require": {
+        "types": "./compat/ps-tree.d.cts",
+        "default": "./compat/ps-tree.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "compat/tree-kill": [
+        "./compat/tree-kill.d.cts"
+      ],
+      "compat/ps-tree": [
+        "./compat/ps-tree.d.cts"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "compat",
+    "!dist/**/*.tsbuildinfo"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "typescript": "~5.7.0"
+  }
+}
