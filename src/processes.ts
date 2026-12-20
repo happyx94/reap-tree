@@ -38,6 +38,7 @@ function run(file: string, args: string[]): Promise<{ stdout: string; pid?: numb
         else resolve({ stdout: String(stdout), pid: child.pid });
       },
     );
+    child.stdin?.end();
   });
 }
 
@@ -125,7 +126,8 @@ export async function fromPs(): Promise<Snapshot> {
 // Windows keeps ParentProcessId after the parent exits and pids get reused.
 const PS1 = [
   '$ErrorActionPreference = "Stop"',
-  '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  // can fail when stdout is a pipe on some hosts; names are still readable without it
+  'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}',
   'Get-CimInstance -ClassName Win32_Process | ForEach-Object {',
   '  $t = 0; if ($_.CreationDate) { $t = $_.CreationDate.ToFileTimeUtc() }',
   '  "{0} {1} {2} {3}" -f $_.ProcessId, $_.ParentProcessId, $t, $_.Name',
