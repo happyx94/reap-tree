@@ -1,6 +1,6 @@
 {
   "name": "reap-tree",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Kill a process and all of its descendants, or list them. Zero dependencies. Drop-in replacement for tree-kill and ps-tree.",
   "keywords": [
     "tree-kill",

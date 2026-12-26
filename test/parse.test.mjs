@@ -34,7 +34,7 @@ test('parsePs without a stat column', () => {
 });
 
 test('parseWindowsList', () => {
-  const out = '0 0 0 System Idle Process\r\n4 0 133000000000000000 System\r\n5100 4 133000000000000100 node.exe\r\n\r\n';
+  const out = '0 0 0 System Idle Process\r\n4 0 1798280000000000 System\r\n5100 4 1798280000123456 node.exe\r\n\r\n';
   const rows = parseWindowsList(out);
   assert.equal(rows.length, 3);
   assert.deepEqual(rows[0], { pid: 0, ppid: 0, started: 0, name: 'System Idle Process', state: '' });
@@ -53,6 +53,39 @@ test('descendants ignores cycles and stale Windows parent ids', () => {
   ];
   assert.deepEqual(descendants(list, 10).map((p) => p.pid), [11]);
   assert.deepEqual(descendants(list, 20).map((p) => p.pid), [21]);
+});
+
+test('descendants from a pid that exited and was reused', () => {
+  // pid 30 first seen with started=100. It exited, leaving orphan 31, and the
+  // pid was then reused by an unrelated process (started=500) with child 32.
+  const list = [
+    { pid: 30, ppid: 4, name: 'new', state: '', started: 500 },
+    { pid: 31, ppid: 30, name: 'orphan', state: '', started: 150 },
+    { pid: 32, ppid: 30, name: 'unrelated', state: '', started: 600 },
+    { pid: 33, ppid: 31, name: 'grandchild', state: '', started: 160 },
+    { pid: 34, ppid: 30, name: 'too old', state: '', started: 50 },
+  ];
+  assert.deepEqual(descendants(list, 30, 100).map((p) => p.pid), [31, 33]);
+  // without the original start time the reused pid's own children win
+  assert.deepEqual(descendants(list, 30).map((p) => p.pid), [32]);
+  // root gone from the list entirely: orphans created after it started still count
+  const gone = list.filter((p) => p.pid !== 30 && p.pid !== 32);
+  assert.deepEqual(descendants(gone, 30, 100).map((p) => p.pid), [31, 33]);
+  // same process still running: its children are returned as usual
+  const same = [{ pid: 30, ppid: 4, name: 'a', state: '', started: 100 }, { pid: 35, ppid: 30, name: 'b', state: '', started: 120 }];
+  assert.deepEqual(descendants(same, 30, 100).map((p) => p.pid), [35]);
+  // edges: same tick as the original root is kept, same tick as the new owner is dropped
+  const edge = [
+    { pid: 30, ppid: 4, name: 'new', state: '', started: 500 },
+    { pid: 36, ppid: 30, name: 'a', state: '', started: 100 },
+    { pid: 37, ppid: 30, name: 'b', state: '', started: 500 },
+    { pid: 38, ppid: 30, name: 'no time', state: '', started: 0 },
+  ];
+  assert.deepEqual(descendants(edge, 30, 100).map((p) => p.pid), [36]);
+  // no time is still accepted when the pid was not reused
+  assert.deepEqual(descendants([same[0], { ...edge[3] }], 30, 100).map((p) => p.pid), [38]);
+  // rootStarted 0 falls back to the plain rule
+  assert.deepEqual(descendants(edge, 30, 0).map((p) => p.pid), [37, 38]);
 });
 
 test('ps fallback lists this process', { skip: process.platform === 'win32' && 'Unix only' }, async () => {

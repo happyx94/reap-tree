@@ -129,7 +129,8 @@ const PS1 = [
   // can fail when stdout is a pipe on some hosts; names are still readable without it
   'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}',
   'Get-CimInstance -ClassName Win32_Process | ForEach-Object {',
-  '  $t = 0; if ($_.CreationDate) { $t = $_.CreationDate.ToFileTimeUtc() }',
+  // microseconds since 1970, small enough to stay exact as a JS number
+  "  $t = 0; if ($_.CreationDate) { $t = [long](($_.CreationDate.ToUniversalTime() - [datetime]'1970-01-01').Ticks / 10) }",
   '  "{0} {1} {2} {3}" -f $_.ProcessId, $_.ParentProcessId, $t, $_.Name',
   '}',
 ].join('\n');
@@ -180,8 +181,14 @@ export async function snapshot(): Promise<Snapshot> {
 /**
  * Descendants of `root` in breadth first order (parents before children).
  * Handles pid cycles and, on Windows, stale parent ids.
+ *
+ * `rootStarted` is the creation time `root` had when it was first seen. Pass it
+ * when walking from a pid that may have exited since: if the pid now belongs to
+ * a newer process, only children created during the old process's lifetime are
+ * returned, so a reused pid never pulls in an unrelated tree. Children with no
+ * creation time are dropped in that case.
  */
-export function descendants(list: RawProcess[], root: number): RawProcess[] {
+export function descendants(list: RawProcess[], root: number, rootStarted?: number): RawProcess[] {
   const byPid = new Map<number, RawProcess>();
   const children = new Map<number, RawProcess[]>();
   for (const p of list) {
@@ -199,8 +206,21 @@ export function descendants(list: RawProcess[], root: number): RawProcess[] {
     const parent = byPid.get(parentPid);
     for (const child of children.get(parentPid) ?? []) {
       if (seen.has(child.pid)) continue;
-      // A child cannot be older than its parent. If it is, the parent id was reused.
-      if (parent?.started && child.started && child.started < parent.started) continue;
+      if (parentPid === root && rootStarted) {
+        const reused = parent?.started !== undefined && parent.started !== 0 && parent.started !== rootStarted;
+        if (!child.started) {
+          // No creation time: can't tell whose child it is if the pid was reused.
+          if (reused) continue;
+        } else {
+          // Must have been created by the process we first saw as root...
+          if (child.started < rootStarted) continue;
+          // ...and before a newer process took over its pid.
+          if (reused && child.started >= parent!.started!) continue;
+        }
+      } else if (parent?.started && child.started && child.started < parent.started) {
+        // A child cannot be older than its parent. If it is, the parent id was reused.
+        continue;
+      }
       seen.add(child.pid);
       out.push(child);
       queue.push(child.pid);

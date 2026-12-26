@@ -1,7 +1,7 @@
 import { constants } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { descendants, snapshot, type ProcessInfo } from './processes.js';
+import { descendants, snapshot, type ProcessInfo, type RawProcess } from './processes.js';
 
 export type { ProcessInfo } from './processes.js';
 
@@ -117,12 +117,22 @@ export async function listProcesses(): Promise<ProcessInfo[]> {
     .map(({ pid, ppid, name, state }) => ({ pid, ppid, name, state }));
 }
 
-/** Children-first order for everything below `roots` that is not in `skip`. */
-function pending(list: ProcessInfo[], roots: number[], skip: Set<number>, helperPid?: number): number[] {
+/**
+ * Children-first order for everything below `roots` that is not in `skip`.
+ * `started` holds the creation time each root had when we first saw it, so a
+ * root pid that exited and was reused is not mistaken for the original.
+ */
+function pending(
+  list: RawProcess[],
+  roots: number[],
+  skip: Set<number>,
+  helperPid: number | undefined,
+  started: Map<number, number | undefined>,
+): number[] {
   const seen = new Set<number>();
   const order: number[] = [];
   for (const r of roots) {
-    for (const p of descendants(list, r)) {
+    for (const p of descendants(list, r, started.get(r))) {
       if (seen.has(p.pid) || skip.has(p.pid) || p.pid === helperPid || !isLiveEntry(p)) continue;
       seen.add(p.pid);
       order.push(p.pid);
@@ -228,6 +238,14 @@ export async function kill(
 
   const signaled: number[] = [];
   const done = new Set<number>();
+  // Creation time of each pid when first seen (Windows only), to spot pid reuse.
+  const started = new Map<number, number | undefined>();
+  const remember = (list: RawProcess[], pids: number[]) => {
+    for (const pid of pids) {
+      if (started.has(pid)) continue;
+      started.set(pid, list.find((p) => p.pid === pid)?.started);
+    }
+  };
   const errors: PidError[] = [];
 
   const send = (p: number, sig: Signal): boolean => {
@@ -277,15 +295,17 @@ export async function kill(
       const present = snap.list.some((p) => p.pid === root);
       if (!present && !isAlive(root)) return { pids: [], escalated: [] };
     }
-    const order = pending(snap.list, [root, ...done], done, snap.helperPid);
+    remember(snap.list, [root]);
+    const order = pending(snap.list, [root, ...done], done, snap.helperPid, started);
     if (first) order.push(root);
     first = false;
+    remember(snap.list, order);
     if (order.length === 0) break;
     for (const p of order) if (send(p, signal)) signaled.push(p);
   }
 
   if (timeout !== undefined) {
-    const escalated = await waitOrEscalate(root, signaled, timeout, escalate, send, errors);
+    const escalated = await waitOrEscalate(root, signaled, timeout, escalate, send, errors, started);
     if (errors.length > 0) throw failure(errors, signaled);
     return { pids: signaled, escalated };
   }
@@ -317,6 +337,7 @@ async function waitOrEscalate(
   escalate: boolean,
   send: (p: number, sig: Signal) => boolean,
   errors: PidError[],
+  started: Map<number, number | undefined>,
 ): Promise<number[]> {
   let alive = await waitFor(signaled, timeout);
   if (alive.length === 0) return [];
@@ -327,9 +348,17 @@ async function waitOrEscalate(
   let extra: number[] = [];
   try {
     const snap = await snapshot();
-    extra = pending(snap.list, [root, ...alive], new Set(), snap.helperPid).filter((p) => !alive.includes(p));
+    // Drop pids that exited during the wait and now belong to a newer process.
+    alive = alive.filter((pid) => {
+      const was = started.get(pid);
+      if (!was) return true;
+      const now = snap.list.find((p) => p.pid === pid);
+      return now !== undefined && now.started === was;
+    });
+    extra = pending(snap.list, [root, ...alive], new Set(), snap.helperPid, started).filter((p) => !alive.includes(p));
   } catch {
-    // keep going with what we know
+    // Keep going with what we know. Without a snapshot the pid reuse check above
+    // is skipped, which is accepted: this only happens if PowerShell fails mid-kill.
   }
   const targets = [...extra, ...alive.filter((p) => p !== root), ...alive.filter((p) => p === root)];
   const escalated: number[] = [];
