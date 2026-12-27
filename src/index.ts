@@ -1,9 +1,17 @@
 import { constants } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { descendants, groupMembers, snapshot, type ProcessInfo, type RawProcess } from './processes.js';
+import {
+  descendants,
+  groupMembers,
+  HelperTimeoutError,
+  snapshot,
+  type ProcessInfo,
+  type RawProcess,
+} from './processes.js';
 
 export type { ProcessInfo } from './processes.js';
+export { HelperTimeoutError } from './processes.js';
 
 export type Signal = NodeJS.Signals | number;
 
@@ -277,6 +285,10 @@ async function freezeTree(scope: Scope): Promise<{ order: number[]; stopped: Set
       }
     }
   } catch (err) {
+    // The process list helper hung (suspected with macOS ps while part of the
+    // tree is stopped). If a tree is already known and stopped, kill that much;
+    // the caller resumes it afterwards.
+    if (err instanceof HelperTimeoutError && tree.length > 0) return { order: tree.reverse(), stopped };
     for (const p of stopped) resume(p, stopped);
     throw err;
   }
@@ -354,16 +366,25 @@ export async function kill(
 
   let first = true;
   if (freeze) {
-    const frozen = await freezeTree(scope);
-    if (frozen === null) return { pids: [], escalated: [] };
+    let frozen: Awaited<ReturnType<typeof freezeTree>> | undefined;
     try {
-      for (const p of frozen.order) if (send(p, signal)) signaled.push(p);
-    } finally {
-      // Resume everything that was stopped, also processes that dropped out of
-      // the tree between freeze rounds.
-      for (const p of frozen.stopped) resume(p, frozen.stopped);
+      frozen = await freezeTree(scope);
+    } catch (err) {
+      // The helper hung before any tree was known. freezeTree has resumed what
+      // it stopped; try once more without freezing.
+      if (!(err instanceof HelperTimeoutError)) throw err;
     }
-    first = false;
+    if (frozen === null) return { pids: [], escalated: [] };
+    if (frozen) {
+      try {
+        for (const p of frozen.order) if (send(p, signal)) signaled.push(p);
+      } finally {
+        // Resume everything that was stopped, also processes that dropped out of
+        // the tree between freeze rounds.
+        for (const p of frozen.stopped) resume(p, frozen.stopped);
+      }
+      first = false;
+    }
   }
 
   // Scan again to catch processes spawned while we were signalling. Windows

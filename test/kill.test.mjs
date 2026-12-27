@@ -1,10 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { kill, listTree, TreeKillError } from '../dist/esm/index.js';
+import { _setPsTimeout } from '../dist/esm/processes.js';
 import { spawnTree, waitDead, cleanup, track, isWin } from './helpers.mjs';
 
 after(cleanup);
@@ -197,3 +198,41 @@ test('group: true escalates after the leader has exited', { skip: isWin && 'Unix
   assert.deepEqual(res.escalated, [t.orphan]);
   assert.deepEqual(await waitDead([t.orphan]), []);
 });
+
+/** Put a fake ps first on PATH whose call number `hangAt` hangs; the others run the real one. */
+function hangingPs(hangAt) {
+  const dir = mkdtempSync(join(tmpdir(), 'reap-tree-ps-'));
+  const count = join(dir, 'count');
+  writeFileSync(
+    join(dir, 'ps'),
+    `#!/bin/sh\necho x >> '${count}'\nif [ "$(wc -l < '${count}' | tr -d ' ')" -eq ${hangAt} ]; then exec sleep 120; fi\nexec /bin/ps "$@"\n`,
+    { mode: 0o755 },
+  );
+  return dir;
+}
+
+for (const [hangAt, when] of [
+  [1, 'before the freeze'],
+  [2, 'mid freeze'],
+]) {
+  test(`kill() still works when ps hangs ${when}`, { skip: process.platform !== 'darwin' && 'macOS reads the process list through ps', timeout: 60000 }, async () => {
+    // Call 1 is the first freeze scan, call 2 the rescan after the tree was
+    // stopped. kill() should give up on the hung call, resume anything it
+    // stopped and still kill the whole tree with SIGTERM, no escalation.
+    const t = await spawnTree(1, 2);
+    const dir = hangingPs(hangAt);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${dir}:${oldPath}`;
+    _setPsTimeout(1000);
+    try {
+      const res = await kill(t.root, 'SIGTERM', { timeout: 5000 });
+      assert.deepEqual([...res.pids].sort(), [...t.pids].sort());
+      assert.deepEqual(res.escalated, []);
+      assert.deepEqual(await waitDead(t.pids), []);
+    } finally {
+      _setPsTimeout(20000);
+      process.env.PATH = oldPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

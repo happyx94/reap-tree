@@ -131,3 +131,27 @@ test('ps fallback lists this process', { skip: process.platform === 'win32' && '
   assert.equal(self.ppid, process.ppid);
   assert.ok(snap.list.some((p) => p.pid === snap.helperPid), 'ps helper pid not reported');
 });
+
+test('a hung ps times out once instead of hanging', { skip: process.platform === 'win32' && 'Unix only', timeout: 20000 }, async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fromPs, HelperTimeoutError } = await import('../dist/esm/processes.js');
+  const dir = mkdtempSync(join(tmpdir(), 'reap-tree-ps-'));
+  const count = join(dir, 'count');
+  writeFileSync(join(dir, 'ps'), `#!/bin/sh\necho x >> '${count}'\nexec sleep 30\n`, { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${dir}:${oldPath}`;
+  try {
+    await assert.rejects(fromPs(1000), (err) => {
+      assert.ok(err instanceof HelperTimeoutError);
+      assert.equal(err.code, 'ETIMEDOUT');
+      return true;
+    });
+    // one attempt, not one per column set
+    assert.equal(readFileSync(count, 'utf8'), 'x\n');
+  } finally {
+    process.env.PATH = oldPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

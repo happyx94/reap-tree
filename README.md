@@ -77,10 +77,10 @@ Differences from the originals:
 ## How it works
 
 - Linux: reads `/proc`, so it works on Alpine and other busybox systems where `ps` options differ. Falls back to `ps` if `/proc` is not readable.
-- macOS and other Unix: `ps -A -o pid,ppid,stat,comm`.
+- macOS and other Unix: `ps -A -o pid,ppid,pgid,stat,comm`.
 - Windows: PowerShell `Get-CimInstance Win32_Process`. Creation times are compared so a reused parent pid does not pull in unrelated processes. If PowerShell is not available, `kill` falls back to `taskkill /T /F`.
 
-Processes can start new children while you kill them. On Unix, for SIGTERM, SIGKILL, SIGINT, SIGQUIT and SIGHUP, reap-tree first stops the tree with SIGSTOP (top down, rescanning until nothing new shows up), sends the signal children first, then sends SIGCONT so the signal is delivered. Pass `freeze: false` to skip this. On Windows the tree is rescanned once after killing; orphans keep their parent id there, so late children are still found.
+Processes can start new children while you kill them. On Unix, for SIGTERM, SIGKILL, SIGINT, SIGQUIT and SIGHUP, reap-tree first stops the tree with SIGSTOP (top down, rescanning until nothing new shows up), sends the signal children first, then sends SIGCONT so the signal is delivered. Pass `freeze: false` to skip this. The process list helper (`ps`, PowerShell) has a time limit (20 s for `ps`, 60 s for PowerShell). If it hangs while the tree is stopped, the tree found so far is signalled and resumed. If it hangs again before anything was found, `kill()` rejects with `HelperTimeoutError` (`code: 'ETIMEDOUT'`; the timeout `TreeKillError` uses the same code, so check the class). On Windows the tree is rescanned once after killing; orphans keep their parent id there, so late children are still found.
 
 ### Orphans and process groups
 

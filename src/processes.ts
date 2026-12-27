@@ -27,8 +27,37 @@ interface Snapshot {
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 
-function run(file: string, args: string[]): Promise<{ stdout: string; pid?: number }> {
+/**
+ * How long a helper (ps, PowerShell) may take before we give up on it. macOS ps
+ * asks the kernel about every process, and we suspect that call may block for
+ * good when a process was stopped at a bad moment (for example by our own
+ * freeze, in the middle of an exec). Without a limit kill() would wait forever
+ * with the tree still frozen.
+ */
+let psTimeoutMs = 20_000;
+
+/** Internal, for tests: change the ps time limit. Not exported from the package. */
+export function _setPsTimeout(ms: number): void {
+  psTimeoutMs = ms;
+}
+const POWERSHELL_TIMEOUT_MS = 60_000;
+
+/**
+ * The process list helper (ps, PowerShell) did not finish in time. Code
+ * ETIMEDOUT, like TreeKillError's timeout; check the class to tell them apart.
+ */
+export class HelperTimeoutError extends Error {
+  readonly code = 'ETIMEDOUT';
+  constructor(file: string, ms: number) {
+    super(`${file} did not finish within ${ms} ms`);
+    this.name = 'HelperTimeoutError';
+  }
+}
+
+export function run(file: string, args: string[], timeoutMs: number): Promise<{ stdout: string; pid?: number }> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const child = execFile(
       file,
       args,
@@ -38,10 +67,28 @@ function run(file: string, args: string[]): Promise<{ stdout: string; pid?: numb
         env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
       },
       (err, stdout) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (err) reject(err);
         else resolve({ stdout: String(stdout), pid: child.pid });
       },
     );
+    // Not execFile's own timeout: that one still waits for the helper to exit,
+    // and a helper stuck in the kernel may not exit even on SIGKILL.
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // gone already
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      reject(new HelperTimeoutError(file, timeoutMs));
+    }, timeoutMs);
     child.stdin?.end();
   });
 }
@@ -120,14 +167,16 @@ const PS_ATTEMPTS: string[][] = [
   ['-o', 'pid,ppid,comm'],
 ];
 
-export async function fromPs(): Promise<Snapshot> {
+export async function fromPs(timeoutMs = psTimeoutMs): Promise<Snapshot> {
   let lastError: unknown;
   for (const args of PS_ATTEMPTS) {
     try {
-      const { stdout, pid } = await run('ps', args);
+      const { stdout, pid } = await run('ps', args, timeoutMs);
       const list = parsePs(stdout);
       if (list.length > 0) return { list, helperPid: pid };
     } catch (err) {
+      // a hung ps won't do better with other columns
+      if (err instanceof HelperTimeoutError) throw err;
       lastError = err;
     }
   }
@@ -169,10 +218,10 @@ async function fromPowerShell(): Promise<Snapshot> {
   const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
   let res: { stdout: string; pid?: number };
   try {
-    res = await run('powershell.exe', args);
+    res = await run('powershell.exe', args, POWERSHELL_TIMEOUT_MS);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    res = await run('pwsh.exe', args);
+    res = await run('pwsh.exe', args, POWERSHELL_TIMEOUT_MS);
   }
   const list = parseWindowsList(res.stdout);
   if (list.length === 0) throw new Error('PowerShell returned no processes');

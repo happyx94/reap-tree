@@ -8,7 +8,7 @@
 //
 // The run gets its own process group and piped output, so leftovers never hold
 // the CI runner's stdout or stderr.
-import { spawn, execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { listProcesses } from '../dist/esm/index.js';
@@ -16,8 +16,11 @@ import { listProcesses } from '../dist/esm/index.js';
 const isWin = process.platform === 'win32';
 const RUN_LIMIT_MS = Number(process.env.REAP_TREE_TEST_LIMIT_MS) || 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 60 * 1000;
+const PS_LIMIT_MS = 10 * 1000;
 // what the tests spawn
 const TEST_NAMES = new Set(['node', 'sh', 'bash', 'dash', 'sleep']);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const files = readdirSync('test')
   .filter((f) => /\.test\.(mjs|cjs)$/.test(f))
@@ -30,7 +33,50 @@ if (major > 20 || (major === 20 && minor >= 11)) args.push(`--test-timeout=${TES
 // don't let a leaked handle keep a test file running after its tests are done
 if (major > 20 || (major === 20 && minor >= 14)) args.push('--test-force-exit');
 
-const before = new Set(isWin ? [] : (await listProcesses()).map((p) => p.pid));
+/** Run a command with a hard time limit that doesn't wait for a stuck child. */
+function capture(file, argv, ms) {
+  return new Promise((resolve) => {
+    let out = '';
+    let done = false;
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const c = spawn(file, argv, { stdio: ['ignore', 'pipe', 'ignore'] });
+    c.stdout.on('data', (d) => (out += d));
+    c.on('error', (err) => finish(`${file} failed: ${err.message}`));
+    c.on('close', () => finish(out));
+    const timer = setTimeout(() => {
+      try {
+        c.kill('SIGKILL');
+      } catch {}
+      c.stdout.destroy();
+      c.unref();
+      finish(`${file} did not finish within ${ms} ms\n${out}`);
+    }, ms);
+  });
+}
+
+const psTable = () =>
+  isWin ? Promise.resolve('') : capture('ps', ['-A', '-o', 'pid,ppid,pgid,stat,etime,command'], PS_LIMIT_MS);
+
+async function processes() {
+  try {
+    return await listProcesses();
+  } catch (err) {
+    console.error(`could not list processes: ${err.message}`);
+    return undefined;
+  }
+}
+
+function exit(status) {
+  // stdout and stderr are async pipes on macOS; let them drain first
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(status)));
+}
+
+const before = isWin ? new Set() : new Set(((await processes()) ?? []).map((p) => p.pid));
 
 const child = spawn(process.execPath, [...args, ...files], {
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -48,24 +94,29 @@ function signalGroup(sig) {
   }
 }
 
-function psTable() {
-  if (isWin) return Promise.resolve('');
-  return new Promise((resolve) => {
-    execFile('ps', ['-A', '-o', 'pid,ppid,pgid,stat,etime,command'], { timeout: 10000 }, (err, out) =>
-      resolve(err ? `ps failed: ${err.message}` : String(out)),
-    );
-  });
+function stopRun() {
+  signalGroup('SIGCONT');
+  signalGroup('SIGKILL');
+  child.stdout.destroy();
+  child.stderr.destroy();
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    signalGroup('SIGCONT');
-    signalGroup('SIGKILL');
+    stopRun();
     process.exit(1);
   });
 }
 
-const exited = new Promise((resolve) => child.on('exit', (code) => resolve({ code })));
+// output is complete once both pipes close; leftovers holding them are cut off below
+const closed = new Promise((resolve) => child.on('close', resolve));
+const exited = new Promise((resolve) => {
+  child.on('exit', (code) => resolve({ code }));
+  child.on('error', (err) => {
+    console.error(`could not start node --test: ${err.message}`);
+    resolve({ code: 1 });
+  });
+});
 let timer;
 const timedOut = new Promise((resolve) => {
   timer = setTimeout(() => resolve('timeout'), RUN_LIMIT_MS);
@@ -73,41 +124,45 @@ const timedOut = new Promise((resolve) => {
 const result = await Promise.race([exited, timedOut]);
 clearTimeout(timer);
 
-if (result === 'timeout') {
-  console.error(`\ntest run still going after ${RUN_LIMIT_MS / 1000}s, process table:`);
-  console.error(await psTable());
-  signalGroup('SIGCONT');
-  signalGroup('SIGKILL');
-  process.exit(1);
-}
-
-let status = result.code ?? 1;
-
-if (!isWin) {
-  // give SIGKILLed processes a moment to be reaped
-  await new Promise((r) => setTimeout(r, 500));
-  const stopped = (await listProcesses()).filter(
-    (p) =>
-      !before.has(p.pid) &&
-      p.pid !== process.pid &&
-      p.state.startsWith('T') &&
-      TEST_NAMES.has(basename(p.name)),
-  );
-  if (stopped.length > 0) {
-    console.error('\nprocesses left stopped after the tests:');
-    for (const p of stopped) console.error(`  pid ${p.pid} ppid ${p.ppid} ${p.state} ${p.name}`);
+let status = 1;
+try {
+  if (result === 'timeout') {
+    console.error(`\ntest run still going after ${RUN_LIMIT_MS / 1000}s, process table:`);
     console.error(await psTable());
-    for (const p of stopped) {
-      for (const sig of ['SIGCONT', 'SIGKILL']) {
-        try {
-          process.kill(p.pid, sig);
-        } catch {}
+  } else {
+    status = result.code ?? 1;
+    await Promise.race([closed, sleep(2000)]);
+    if (!isWin) {
+      // give SIGKILLed processes a moment to be reaped
+      await sleep(500);
+      const now = await processes();
+      if (!now) {
+        status = 1;
+      } else {
+        const stopped = now.filter(
+          (p) =>
+            !before.has(p.pid) &&
+            p.pid !== process.pid &&
+            p.state.startsWith('T') &&
+            TEST_NAMES.has(basename(p.name)),
+        );
+        if (stopped.length > 0) {
+          console.error('\nprocesses left stopped after the tests:');
+          for (const p of stopped) console.error(`  pid ${p.pid} ppid ${p.ppid} ${p.state} ${p.name}`);
+          console.error(await psTable());
+          for (const p of stopped) {
+            for (const sig of ['SIGCONT', 'SIGKILL']) {
+              try {
+                process.kill(p.pid, sig);
+              } catch {}
+            }
+          }
+          status = 1;
+        }
       }
     }
-    status = 1;
   }
-  signalGroup('SIGCONT');
-  signalGroup('SIGKILL');
+} finally {
+  stopRun();
 }
-
-process.exit(status);
+exit(status);

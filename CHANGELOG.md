@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- `ps` and PowerShell now have a time limit (20 s and 60 s). On macOS we suspect `ps` can block for good when part of the tree was stopped by the freeze, which would leave `kill()` waiting forever with the tree still stopped. It's the likely cause of hung macOS CI runs, not confirmed by logs. Now `kill()` signals the tree it already found, resumes it and carries on. If `ps` hangs before any tree is known, `kill()` tries once more without freezing and rejects with `HelperTimeoutError` (`code: 'ETIMEDOUT'`) if that hangs too. `listTree()` and `listProcesses()` reject the same way instead of hanging.
+- `HelperTimeoutError` is exported.
+- Tests: per test timeout, a watchdog for the whole run, and a check that no test process is left stopped.
+
 ## 0.2.0
 
 - New `group` option for `kill()` and `listTree()` (Unix). It also covers processes in the process group led by `pid`, so children orphaned by a parent that exited early are still found. Works after the group leader has exited, as long as something in the group is still running.
