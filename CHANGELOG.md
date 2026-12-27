@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- Unix: pid reuse is now caught the way it already was on Windows. Start times are read from `/proc` (Linux) and `ps -o lstart` (macOS and BSD), so the rescans and the SIGKILL escalation no longer signal a pid that exited and went to an unrelated process, or walk into that process's children. macOS times are wall clock and only compared for equality.
+- Linux: the start time is checked again right before each SIGSTOP, signal and SIGCONT, which narrows the window for hitting a pid recycled after the scan to the moment between the check and the signal. The wait also stops tracking a reused pid.
+- The start time comes from the same `ps` call as before. A `ps` that doesn't know lstart costs one failed call, then the old columns are used for the rest of the process.
+
 ## 0.2.1
 
 - `ps` and PowerShell now have a time limit (20 s and 60 s). On macOS we suspect `ps` can block for good when part of the tree was stopped by the freeze, which would leave `kill()` waiting forever with the tree still stopped. It's the likely cause of hung macOS CI runs, not confirmed by logs. Now `kill()` signals the tree it already found, resumes it and carries on. If `ps` hangs before any tree is known, `kill()` tries once more without freezing and rejects with `HelperTimeoutError` (`code: 'ETIMEDOUT'`) if that hangs too. `listTree()` and `listProcesses()` reject the same way instead of hanging.

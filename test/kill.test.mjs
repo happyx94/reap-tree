@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { kill, listTree, TreeKillError } from '../dist/esm/index.js';
-import { _setPsTimeout } from '../dist/esm/processes.js';
+import { _setPsTimeout, _setStartReader } from '../dist/esm/processes.js';
 import { spawnTree, waitDead, cleanup, track, isWin } from './helpers.mjs';
 
 after(cleanup);
@@ -236,3 +236,54 @@ for (const [hangAt, when] of [
     }
   });
 }
+
+test('Linux: a pid whose start time changed is never signalled', { skip: process.platform !== 'linux' && 'Linux only', timeout: 30000 }, async () => {
+  const t = await spawnTree(1, 2);
+  const [, reused, other] = t.pids;
+  // pretend `reused` exited after the scan and its pid went to a new process
+  let calls = 0;
+  _setStartReader((pid) => {
+    const real = procStart(pid);
+    if (pid !== reused || real === null) return real;
+    calls++;
+    return real + 1;
+  });
+  try {
+    const res = await kill(t.root, 'SIGTERM', { timeout: 5000 });
+    assert.ok(calls > 0, 'start time never checked');
+    assert.ok(!res.pids.includes(reused), 'reused pid was signalled');
+    assert.ok(res.pids.includes(other));
+    assert.ok(res.pids.includes(t.root));
+    assert.deepEqual(await waitDead([t.root, other]), []);
+    // not stopped either: it must still be running normally
+    const state = readFileSync(`/proc/${reused}/stat`, 'utf8').split(') ')[1][0];
+    assert.notEqual(state, 'T');
+    assert.deepEqual(await waitDead([reused], 200), [reused]);
+  } finally {
+    _setStartReader();
+    process.kill(reused, 'SIGKILL');
+  }
+  assert.deepEqual(await waitDead([reused]), []);
+});
+
+function procStart(pid) {
+  try {
+    return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[19]);
+  } catch {
+    return null;
+  }
+}
+
+test('Linux: an unreadable start time still signals the pid', { skip: process.platform !== 'linux' && 'Linux only', timeout: 30000 }, async () => {
+  const t = await spawnTree(1, 1);
+  const [, child] = t.pids;
+  // like hidepid or EACCES: can't tell, so it must not be treated as reused
+  _setStartReader((pid) => (pid === child ? undefined : procStart(pid)));
+  try {
+    const res = await kill(t.root, 'SIGTERM', { timeout: 5000 });
+    assert.ok(res.pids.includes(child));
+  } finally {
+    _setStartReader();
+  }
+  assert.deepEqual(await waitDead(t.pids), []);
+});

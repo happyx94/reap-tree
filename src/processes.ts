@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 
 export interface ProcessInfo {
@@ -11,11 +12,20 @@ export interface ProcessInfo {
 }
 
 /**
- * Internal row. `started` is the creation time, used on Windows to reject stale
- * parent ids. `pgid` is the process group id on Unix, when the OS reports it.
+ * Internal row. `started` is the creation time, used to spot reused pids and
+ * stale parent ids. Its unit depends on the platform and it is only compared
+ * with other values from the same machine: Windows microseconds since 1970,
+ * Linux clock ticks since boot (/proc), macOS and BSD milliseconds since 1970
+ * with 1 s resolution (ps lstart). `pgid` is the process group id on Unix, when
+ * the OS reports it.
  */
 export interface RawProcess extends ProcessInfo {
   started?: number;
+  /**
+   * `started` is wall clock time (ps lstart), which can step back. Such times
+   * are only compared for equality, never for order.
+   */
+  wallClock?: boolean;
   pgid?: number;
 }
 
@@ -40,6 +50,11 @@ let psTimeoutMs = 20_000;
 export function _setPsTimeout(ms: number): void {
   psTimeoutMs = ms;
 }
+
+/** Internal, for tests: forget which ps column set worked. */
+export function _resetPsColumns(): void {
+  psAttempt = 0;
+}
 const POWERSHELL_TIMEOUT_MS = 60_000;
 
 /**
@@ -54,7 +69,12 @@ export class HelperTimeoutError extends Error {
   }
 }
 
-export function run(file: string, args: string[], timeoutMs: number): Promise<{ stdout: string; pid?: number }> {
+export function run(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  env: Record<string, string> = {},
+): Promise<{ stdout: string; pid?: number }> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -64,7 +84,7 @@ export function run(file: string, args: string[], timeoutMs: number): Promise<{ 
       {
         maxBuffer: MAX_BUFFER,
         windowsHide: true,
-        env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+        env: { ...process.env, LC_ALL: 'C', LANG: 'C', ...env },
       },
       (err, stdout) => {
         if (settled) return;
@@ -103,10 +123,39 @@ export function parseProcStat(text: string): RawProcess | undefined {
   const state = rest[0] ?? '';
   const ppid = Number(rest[1]);
   const pgid = Number(rest[2]);
+  // field 22, starttime: clock ticks after boot
+  const started = Number(rest[19]);
   if (!Number.isInteger(pid) || !Number.isInteger(ppid)) return undefined;
   const info: RawProcess = { pid, ppid, name: text.slice(open + 1, close), state };
   if (Number.isInteger(pgid) && pgid > 0) info.pgid = pgid;
+  if (Number.isSafeInteger(started) && started > 0) info.started = started;
   return info;
+}
+
+function readProcStart(pid: number): number | null | undefined {
+  let text: string;
+  try {
+    text = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ESRCH' ? null : undefined;
+  }
+  return parseProcStat(text)?.started;
+}
+
+let startReader: (pid: number) => number | null | undefined = readProcStart;
+
+/** Internal, for tests: replace the /proc start time reader. Pass nothing to restore it. */
+export function _setStartReader(fn?: (pid: number) => number | null | undefined): void {
+  startReader = fn ?? readProcStart;
+}
+
+/**
+ * Linux only: the start time /proc reports for pid right now. null if the pid
+ * is gone, undefined if it can't be told. Same unit as `started` from /proc.
+ */
+export function currentStart(pid: number): number | null | undefined {
+  return startReader(pid);
 }
 
 async function fromProc(): Promise<Snapshot> {
@@ -141,10 +190,23 @@ export function parsePs(stdout: string): RawProcess[] {
   const iStat = header.findIndex((h) => h === 'STAT' || h === 'S');
   const iName = header.findIndex((h) => h === 'COMMAND' || h === 'COMM' || h === 'UCOMM');
   const iPgid = header.findIndex((h) => h === 'PGID' || h === 'PGRP');
+  // lstart: one header word, five value words. Only supported right before the
+  // command column, which is how we ask for it.
+  const iStart = header.indexOf('STARTED');
   if (iPid < 0 || iPpid < 0) throw new Error(`unexpected ps header: ${lines[0]}`);
+  if (iStart >= 0 && (iName !== iStart + 1 || iPid > iStart || iPpid > iStart || iPgid > iStart)) {
+    throw new Error(`unexpected ps header: ${lines[0]}`);
+  }
   const list: RawProcess[] = [];
   for (const line of lines.slice(1)) {
-    const cols = line.trim().split(/\s+/);
+    let cols = line.trim().split(/\s+/);
+    let started: number | undefined;
+    if (iStart >= 0) {
+      // always five words in the C locale; a value we can't read just leaves
+      // the start time unknown
+      started = parseLstart(cols.slice(iStart, iStart + 5));
+      cols = [...cols.slice(0, iStart), '-', ...cols.slice(iStart + 5)];
+    }
     const pid = Number(cols[iPid]);
     const ppid = Number(cols[iPpid]);
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
@@ -153,12 +215,36 @@ export function parsePs(stdout: string): RawProcess[] {
     const row: RawProcess = { pid, ppid, name, state };
     const pgid = iPgid >= 0 && iPgid !== iName ? Number(cols[iPgid]) : NaN;
     if (Number.isInteger(pgid) && pgid > 0) row.pgid = pgid;
+    // 0 (some kernel processes on macOS) means unknown, like elsewhere
+    if (started) {
+      row.started = started;
+      row.wallClock = true;
+    }
     list.push(row);
   }
   return list;
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * Parse the 5 tokens of a ps lstart value in the C locale, for example
+ * `Sun Dec 27 03:42:30 2026`. ps runs with TZ=UTC0, so the time is UTC.
+ * Returns milliseconds since 1970 (0 for the epoch itself, treated as unknown
+ * by the caller), or undefined if the tokens don't match.
+ */
+export function parseLstart(tokens: string[]): number | undefined {
+  if (tokens.length !== 5) return undefined;
+  const [, mon, day, time, year] = tokens as [string, string, string, string, string];
+  const m = MONTHS.indexOf(mon);
+  const t = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(time);
+  if (m < 0 || !t || !/^\d{1,2}$/.test(day) || !/^\d{4}$/.test(year)) return undefined;
+  const ms = Date.UTC(Number(year), m, Number(day), Number(t[1]), Number(t[2]), Number(t[3]));
+  return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
 const PS_ATTEMPTS: string[][] = [
+  ['-A', '-o', 'pid,ppid,pgid,stat,lstart,comm'],
   ['-A', '-o', 'pid,ppid,pgid,stat,comm'],
   ['-A', '-o', 'pid,ppid,stat,comm'],
   // busybox ps has no -A and lists everything by default
@@ -167,13 +253,20 @@ const PS_ATTEMPTS: string[][] = [
   ['-o', 'pid,ppid,comm'],
 ];
 
+// First column set to try. Moves to the one that worked, so a ps that rejects
+// lstart costs one failed call per process, not one per scan.
+let psAttempt = 0;
+
 export async function fromPs(timeoutMs = psTimeoutMs): Promise<Snapshot> {
   let lastError: unknown;
-  for (const args of PS_ATTEMPTS) {
+  for (let i = psAttempt; i < PS_ATTEMPTS.length; i++) {
     try {
-      const { stdout, pid } = await run('ps', args, timeoutMs);
+      const { stdout, pid } = await run('ps', PS_ATTEMPTS[i]!, timeoutMs, { TZ: 'UTC0' });
       const list = parsePs(stdout);
-      if (list.length > 0) return { list, helperPid: pid };
+      if (list.length > 0) {
+        psAttempt = i;
+        return { list, helperPid: pid };
+      }
     } catch (err) {
       // a hung ps won't do better with other columns
       if (err instanceof HelperTimeoutError) throw err;
@@ -228,13 +321,28 @@ async function fromPowerShell(): Promise<Snapshot> {
   return { list, helperPid: res.pid };
 }
 
+/**
+ * True unless `now` (the row for the same pid in a newer scan) shows a
+ * different creation time than `was`. Unknown on either side counts as same.
+ */
+export function sameStart(was: number | undefined, now: RawProcess | undefined): boolean {
+  return now !== undefined && (!was || now.started === undefined || now.started === was);
+}
+
 export async function snapshot(): Promise<Snapshot> {
   if (process.platform === 'win32') return fromPowerShell();
   if (process.platform === 'linux' || process.platform === 'android') {
     try {
       return await fromProc();
     } catch {
-      return fromPs();
+      // ps start times are on a different scale than /proc ones. Drop them so
+      // the two are never compared within one kill().
+      const snap = await fromPs();
+      for (const p of snap.list) {
+        delete p.started;
+        delete p.wallClock;
+      }
+      return snap;
     }
   }
   return fromPs();
@@ -268,7 +376,12 @@ export function descendants(list: RawProcess[], root: number, rootStarted?: numb
     const parent = byPid.get(parentPid);
     for (const child of children.get(parentPid) ?? []) {
       if (seen.has(child.pid)) continue;
-      if (parentPid === root && rootStarted) {
+      if (child.wallClock || parent?.wallClock) {
+        // Unix ps times: the kernel's parent ids can be trusted (orphans are
+        // reparented at once) and wall clock times can step back, so only check
+        // that the root pid still belongs to the process first seen.
+        if (parentPid === root && rootStarted && parent?.started && parent.started !== rootStarted) continue;
+      } else if (parentPid === root && rootStarted) {
         const reused = parent?.started !== undefined && parent.started !== 0 && parent.started !== rootStarted;
         if (!child.started) {
           // No creation time: can't tell whose child it is if the pid was reused.

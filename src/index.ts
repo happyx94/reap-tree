@@ -2,9 +2,11 @@ import { constants } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
+  currentStart,
   descendants,
   groupMembers,
   HelperTimeoutError,
+  sameStart,
   snapshot,
   type ProcessInfo,
   type RawProcess,
@@ -110,6 +112,19 @@ export function isAlive(pid: number): boolean {
     if ((err as NodeJS.ErrnoException).code !== 'EPERM') return false;
   }
   return !isZombie(pid);
+}
+
+/**
+ * False only when pid is known to no longer be the process first seen with
+ * creation time `was`. Linux reads /proc/<pid>/stat right before each signal;
+ * elsewhere there is no cheap per pid check and only the rescans compare
+ * creation times.
+ */
+function sameProcess(pid: number, was: number | undefined): boolean {
+  if (!IS_LINUX || !was) return true;
+  const now = currentStart(pid);
+  if (now === undefined) return true;
+  return now === was;
 }
 
 function isLiveEntry(p: ProcessInfo): boolean {
@@ -239,8 +254,8 @@ function signalName(n: number): string {
   return String(n);
 }
 
-function resume(pid: number, stopped: Set<number>): void {
-  if (!stopped.has(pid) || pid === process.pid) return;
+function resume(pid: number, stopped: Set<number>, started: Map<number, number | undefined>): void {
+  if (!stopped.has(pid) || pid === process.pid || !sameProcess(pid, started.get(pid))) return;
   try {
     process.kill(pid, 'SIGCONT');
   } catch {
@@ -253,7 +268,11 @@ function resume(pid: number, stopped: Set<number>): void {
  * until no new process shows up. Returns the tree children first, or null if
  * there is nothing to kill.
  */
-async function freezeTree(scope: Scope): Promise<{ order: number[]; stopped: Set<number> } | null> {
+async function freezeTree(
+  scope: Scope,
+  started: Map<number, number | undefined>,
+  remember: (list: RawProcess[], pids: number[]) => void,
+): Promise<{ order: number[]; stopped: Set<number> } | null> {
   const root = scope.root;
   const stopped = new Set<number>();
   let tree: number[] = [];
@@ -271,12 +290,15 @@ async function freezeTree(scope: Scope): Promise<{ order: number[]; stopped: Set
         seen.add(p.pid);
         tree.push(p.pid);
       }
+      remember(snap.list, tree);
       const fresh = tree.filter((p) => !stopped.has(p));
       if (fresh.length === 0) break;
       for (const p of fresh) {
         stopped.add(p);
         // never stop ourselves, that would hang the caller
         if (p === process.pid) continue;
+        // exited and reused since the scan; later rounds won't pick it up again
+        if (!sameProcess(p, started.get(p))) continue;
         try {
           process.kill(p, 'SIGSTOP');
         } catch {
@@ -289,7 +311,7 @@ async function freezeTree(scope: Scope): Promise<{ order: number[]; stopped: Set
     // tree is stopped). If a tree is already known and stopped, kill that much;
     // the caller resumes it afterwards.
     if (err instanceof HelperTimeoutError && tree.length > 0) return { order: tree.reverse(), stopped };
-    for (const p of stopped) resume(p, stopped);
+    for (const p of stopped) resume(p, stopped, started);
     throw err;
   }
   return { order: tree.reverse(), stopped };
@@ -338,7 +360,7 @@ export async function kill(
 
   const signaled: number[] = [];
   const done = new Set<number>();
-  // Creation time of each pid when first seen (Windows only), to spot pid reuse.
+  // Creation time of each pid when first seen, to spot pid reuse.
   const started = new Map<number, number | undefined>();
   const remember = (list: RawProcess[], pids: number[]) => {
     for (const pid of pids) {
@@ -350,6 +372,10 @@ export async function kill(
 
   const send = (p: number, sig: Signal): boolean => {
     done.add(p);
+    // The pid exited and now belongs to another process: same as gone. Start
+    // times are kept per pid for the whole call, so if a pid wraps around and is
+    // reused inside the tree during one kill(), that new process is missed too.
+    if (!sameProcess(p, started.get(p))) return false;
     try {
       process.kill(p, sig);
       return true;
@@ -368,7 +394,7 @@ export async function kill(
   if (freeze) {
     let frozen: Awaited<ReturnType<typeof freezeTree>> | undefined;
     try {
-      frozen = await freezeTree(scope);
+      frozen = await freezeTree(scope, started, remember);
     } catch (err) {
       // The helper hung before any tree was known. freezeTree has resumed what
       // it stopped; try once more without freezing.
@@ -381,7 +407,7 @@ export async function kill(
       } finally {
         // Resume everything that was stopped, also processes that dropped out of
         // the tree between freeze rounds.
-        for (const p of frozen.stopped) resume(p, frozen.stopped);
+        for (const p of frozen.stopped) resume(p, frozen.stopped, started);
       }
       first = false;
     }
@@ -417,7 +443,7 @@ export async function kill(
   }
 
   if (timeout !== undefined) {
-    const escalated = await waitOrEscalate(scope, signaled, timeout, escalate, send, errors, started);
+    const escalated = await waitOrEscalate(scope, signaled, timeout, escalate, send, errors, started, remember);
     if (errors.length > 0) throw failure(errors, signaled);
     return { pids: signaled, escalated };
   }
@@ -432,12 +458,13 @@ function failure(errors: PidError[], pids: number[]): TreeKillError {
   return new TreeKillError(`could not signal pid ${list}: ${first.error.message}`, code, errors, pids);
 }
 
-async function waitFor(pids: number[], ms: number): Promise<number[]> {
+async function waitFor(pids: number[], ms: number, started: Map<number, number | undefined>): Promise<number[]> {
   const deadline = Date.now() + ms;
-  let alive = pids.filter(isAlive);
+  const running = (pid: number) => isAlive(pid) && sameProcess(pid, started.get(pid));
+  let alive = pids.filter(running);
   while (alive.length > 0 && Date.now() < deadline) {
     await sleep(Math.min(POLL_MS, Math.max(1, deadline - Date.now())));
-    alive = alive.filter(isAlive);
+    alive = alive.filter(running);
   }
   return alive;
 }
@@ -450,9 +477,10 @@ async function waitOrEscalate(
   send: (p: number, sig: Signal) => boolean,
   errors: PidError[],
   started: Map<number, number | undefined>,
+  remember: (list: RawProcess[], pids: number[]) => void,
 ): Promise<number[]> {
   const root = scope.root;
-  let alive = await waitFor(signaled, timeout);
+  let alive = await waitFor(signaled, timeout, started);
   if (alive.length === 0) return [];
   if (!escalate) {
     throw new TreeKillError(`processes still running after ${timeout} ms: ${alive.join(', ')}`, 'ETIMEDOUT', [], alive);
@@ -465,14 +493,14 @@ async function waitOrEscalate(
     alive = alive.filter((pid) => {
       const was = started.get(pid);
       if (!was) return true;
-      const now = snap.list.find((p) => p.pid === pid);
-      return now !== undefined && now.started === was;
+      return sameStart(was, snap.list.find((p) => p.pid === pid));
     });
     scope.observe(snap.list);
     const roots = scope.rootPresent ? [root, ...alive] : alive;
     extra = pending(snap.list, roots, new Set(), snap.helperPid, started, scope.extras(snap.list)).filter(
       (p) => !alive.includes(p),
     );
+    remember(snap.list, extra);
   } catch {
     // Keep going with what we know. Without a snapshot the pid reuse check above
     // is skipped, which is accepted: this only happens if PowerShell fails mid-kill.
@@ -492,7 +520,7 @@ async function waitOrEscalate(
       errors.push({ pid: root, error: err as Error });
     }
   }
-  alive = await waitFor(escalated, KILL_GRACE_MS);
+  alive = await waitFor(escalated, KILL_GRACE_MS, started);
   if (alive.length > 0) {
     throw new TreeKillError(`processes survived SIGKILL: ${alive.join(', ')}`, 'ETIMEDOUT', [], alive);
   }
