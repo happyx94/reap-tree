@@ -359,7 +359,9 @@ export async function kill(
     try {
       for (const p of frozen.order) if (send(p, signal)) signaled.push(p);
     } finally {
-      for (const p of frozen.order) resume(p, frozen.stopped);
+      // Resume everything that was stopped, also processes that dropped out of
+      // the tree between freeze rounds.
+      for (const p of frozen.stopped) resume(p, frozen.stopped);
     }
     first = false;
   }

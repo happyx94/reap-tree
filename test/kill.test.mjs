@@ -110,28 +110,38 @@ function spawnOrphan(keepRoot, ignoreTerm = false) {
   const script = `(${trap}sleep 30 >/dev/null 2>&1 & echo $!)${keepRoot ? '; exec sleep 30' : ''}`;
   const child = spawn('sh', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise((r) => child.on('exit', r));
+  orphans.add(child.pid);
   return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('sh never printed the orphan pid')), 10000);
     let buf = '';
     child.stdout.on('data', (d) => {
       buf += d;
       const i = buf.indexOf('\n');
       if (i >= 0) {
+        clearTimeout(timer);
         const orphan = Number(buf.slice(0, i));
         orphans.add(orphan);
-        orphans.add(child.pid);
-        resolve({ root: child.pid, orphan, exited, child });
+        resolve({ root: child.pid, orphan, exited: withTimeout(exited, 'sh did not exit'), child });
       }
     });
     child.on('error', reject);
   });
 }
 
+function withTimeout(promise, message, ms = 10000) {
+  let timer;
+  const t = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(message)), ms)));
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
 const orphans = new Set();
 after(() => {
   for (const p of orphans) {
-    try {
-      process.kill(p, 'SIGKILL');
-    } catch {}
+    for (const sig of ['SIGCONT', 'SIGKILL']) {
+      try {
+        process.kill(p, sig);
+      } catch {}
+    }
   }
 });
 
@@ -145,7 +155,7 @@ async function waitOrphaned(t) {
   throw new Error('orphan never left the tree');
 }
 
-test('group: true also kills orphans left in the process group', { skip: isWin && 'Unix only' }, async () => {
+test('group: true also kills orphans left in the process group', { skip: isWin && 'Unix only', timeout: 30000 }, async () => {
   const t = await spawnOrphan(true);
   // without group the orphan is out of reach
   await waitOrphaned(t);
@@ -156,7 +166,7 @@ test('group: true also kills orphans left in the process group', { skip: isWin &
   assert.deepEqual(await waitDead([t.root, t.orphan]), []);
 });
 
-test('group: true works after the group leader has exited', { skip: isWin && 'Unix only' }, async () => {
+test('group: true works after the group leader has exited', { skip: isWin && 'Unix only', timeout: 30000 }, async () => {
   const t = await spawnOrphan(false);
   await t.exited;
   assert.deepEqual(await kill(t.root), { pids: [], escalated: [] });
@@ -166,21 +176,21 @@ test('group: true works after the group leader has exited', { skip: isWin && 'Un
   assert.deepEqual(await waitDead([t.orphan]), []);
 });
 
-test('group: true with freeze: false and SIGKILL', { skip: isWin && 'Unix only' }, async () => {
+test('group: true with freeze: false and SIGKILL', { skip: isWin && 'Unix only', timeout: 30000 }, async () => {
   const t = await spawnOrphan(true);
   const res = await kill(t.root, 'SIGKILL', { group: true, freeze: false, timeout: 5000 });
   assert.ok(res.pids.includes(t.orphan));
   assert.deepEqual(await waitDead([t.root, t.orphan]), []);
 });
 
-test('group: true on a pid that leads no group is the same as without', async () => {
+test('group: true on a pid that leads no group is the same as without', { timeout: 30000 }, async () => {
   const t = await spawnTree(1, 2);
   const res = await kill(t.root, { group: true, timeout: 5000 });
   assert.deepEqual([...res.pids].sort(), [...t.pids].sort());
   assert.deepEqual(await waitDead(t.pids), []);
 });
 
-test('group: true escalates to SIGKILL for an orphan that ignores SIGTERM', { skip: isWin && 'Unix only' }, async () => {
+test('group: true escalates to SIGKILL for an orphan that ignores SIGTERM', { skip: isWin && 'Unix only', timeout: 30000 }, async () => {
   const t = await spawnOrphan(true, true);
   await waitOrphaned(t);
   const res = await kill(t.root, 'SIGTERM', { group: true, timeout: 500 });
@@ -189,7 +199,7 @@ test('group: true escalates to SIGKILL for an orphan that ignores SIGTERM', { sk
   assert.deepEqual(await waitDead([t.root, t.orphan]), []);
 });
 
-test('group: true escalates after the leader has exited', { skip: isWin && 'Unix only' }, async () => {
+test('group: true escalates after the leader has exited', { skip: isWin && 'Unix only', timeout: 30000 }, async () => {
   const t = await spawnOrphan(false, true);
   await t.exited;
   const res = await kill(t.root, 'SIGTERM', { group: true, timeout: 500 });
