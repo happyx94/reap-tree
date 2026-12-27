@@ -10,9 +10,13 @@ export interface ProcessInfo {
   state: string;
 }
 
-/** Internal row. `started` is the creation time, used on Windows to reject stale parent ids. */
+/**
+ * Internal row. `started` is the creation time, used on Windows to reject stale
+ * parent ids. `pgid` is the process group id on Unix, when the OS reports it.
+ */
 export interface RawProcess extends ProcessInfo {
   started?: number;
+  pgid?: number;
 }
 
 interface Snapshot {
@@ -51,8 +55,11 @@ export function parseProcStat(text: string): RawProcess | undefined {
   const rest = text.slice(close + 2).split(' ');
   const state = rest[0] ?? '';
   const ppid = Number(rest[1]);
+  const pgid = Number(rest[2]);
   if (!Number.isInteger(pid) || !Number.isInteger(ppid)) return undefined;
-  return { pid, ppid, name: text.slice(open + 1, close), state };
+  const info: RawProcess = { pid, ppid, name: text.slice(open + 1, close), state };
+  if (Number.isInteger(pgid) && pgid > 0) info.pgid = pgid;
+  return info;
 }
 
 async function fromProc(): Promise<Snapshot> {
@@ -78,7 +85,7 @@ async function fromProc(): Promise<Snapshot> {
  * comes from the header so BSD, procps and busybox all work. The command column
  * is last and may contain spaces.
  */
-export function parsePs(stdout: string): ProcessInfo[] {
+export function parsePs(stdout: string): RawProcess[] {
   const lines = stdout.split(/\r?\n/).filter((l) => l.trim() !== '');
   if (lines.length === 0) return [];
   const header = lines[0]!.trim().split(/\s+/).map((h) => h.toUpperCase());
@@ -86,8 +93,9 @@ export function parsePs(stdout: string): ProcessInfo[] {
   const iPpid = header.indexOf('PPID');
   const iStat = header.findIndex((h) => h === 'STAT' || h === 'S');
   const iName = header.findIndex((h) => h === 'COMMAND' || h === 'COMM' || h === 'UCOMM');
+  const iPgid = header.findIndex((h) => h === 'PGID' || h === 'PGRP');
   if (iPid < 0 || iPpid < 0) throw new Error(`unexpected ps header: ${lines[0]}`);
-  const list: ProcessInfo[] = [];
+  const list: RawProcess[] = [];
   for (const line of lines.slice(1)) {
     const cols = line.trim().split(/\s+/);
     const pid = Number(cols[iPid]);
@@ -95,14 +103,19 @@ export function parsePs(stdout: string): ProcessInfo[] {
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
     const name = iName >= 0 ? cols.slice(iName).join(' ') : '';
     const state = iStat >= 0 && iStat !== iName ? (cols[iStat] ?? '') : '';
-    list.push({ pid, ppid, name, state });
+    const row: RawProcess = { pid, ppid, name, state };
+    const pgid = iPgid >= 0 && iPgid !== iName ? Number(cols[iPgid]) : NaN;
+    if (Number.isInteger(pgid) && pgid > 0) row.pgid = pgid;
+    list.push(row);
   }
   return list;
 }
 
 const PS_ATTEMPTS: string[][] = [
+  ['-A', '-o', 'pid,ppid,pgid,stat,comm'],
   ['-A', '-o', 'pid,ppid,stat,comm'],
   // busybox ps has no -A and lists everything by default
+  ['-o', 'pid,ppid,pgid,stat,comm'],
   ['-o', 'pid,ppid,stat,comm'],
   ['-o', 'pid,ppid,comm'],
 ];
@@ -226,5 +239,54 @@ export function descendants(list: RawProcess[], root: number, rootStarted?: numb
       queue.push(child.pid);
     }
   }
+  return out;
+}
+
+/**
+ * Every process in process group `pgid` plus everything below those processes,
+ * parents before children. Catches children that left the parent/child tree
+ * (their parent exited and they were reparented) but stayed in the group.
+ * Process groups only exist on Unix, so Windows creation times are not checked.
+ */
+export function groupMembers(list: RawProcess[], pgid: number): RawProcess[] {
+  const children = new Map<number, RawProcess[]>();
+  for (const p of list) {
+    if (p.pid === p.ppid) continue;
+    let arr = children.get(p.ppid);
+    if (!arr) children.set(p.ppid, (arr = []));
+    arr.push(p);
+  }
+  const inSet = new Set<number>();
+  const stack = list.filter((p) => p.pgid === pgid);
+  for (const p of stack) inSet.add(p.pid);
+  while (stack.length > 0) {
+    for (const c of children.get(stack.pop()!.pid) ?? []) {
+      if (inSet.has(c.pid)) continue;
+      inSet.add(c.pid);
+      stack.push(c);
+    }
+  }
+  // Walk down from the processes whose parent is outside the set, so parents
+  // always come before their children.
+  const out: RawProcess[] = [];
+  const seen = new Set<number>();
+  const queue: RawProcess[] = [];
+  for (const p of list) {
+    if (!inSet.has(p.pid) || seen.has(p.pid)) continue;
+    if (p.ppid !== p.pid && inSet.has(p.ppid)) continue;
+    seen.add(p.pid);
+    queue.push(p);
+  }
+  while (queue.length > 0) {
+    const p = queue.shift()!;
+    out.push(p);
+    for (const c of children.get(p.pid) ?? []) {
+      if (!inSet.has(c.pid) || seen.has(c.pid)) continue;
+      seen.add(c.pid);
+      queue.push(c);
+    }
+  }
+  // Anything left sits in a parent id cycle; keep it rather than drop it.
+  for (const p of list) if (inSet.has(p.pid) && !seen.has(p.pid)) (seen.add(p.pid), out.push(p));
   return out;
 }

@@ -1,7 +1,7 @@
 import { constants } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { descendants, snapshot, type ProcessInfo, type RawProcess } from './processes.js';
+import { descendants, groupMembers, snapshot, type ProcessInfo, type RawProcess } from './processes.js';
 
 export type { ProcessInfo } from './processes.js';
 
@@ -21,6 +21,18 @@ export interface KillOptions {
    * for SIGTERM, SIGKILL, SIGINT, SIGQUIT and SIGHUP.
    */
   freeze?: boolean;
+  /**
+   * Unix only. Also kill processes in the process group whose id is `pid`, and
+   * their children, even if they are no longer below `pid`. Useful when `pid`
+   * was spawned with `detached: true` and something in the tree was orphaned.
+   * Default false.
+   */
+  group?: boolean;
+}
+
+export interface ListOptions {
+  /** Unix only. Also list processes in the process group whose id is `pid`. See KillOptions.group. */
+  group?: boolean;
 }
 
 export interface KillResult {
@@ -98,15 +110,83 @@ function isLiveEntry(p: ProcessInfo): boolean {
 
 /**
  * List every descendant of pid, parents before children. Resolves to an empty
- * array if the process does not exist or has no children.
+ * array if the process does not exist or has no children. With `group`, also
+ * lists the process group led by pid (see KillOptions.group).
  */
-export async function listTree(pid: number): Promise<ProcessInfo[]> {
+export async function listTree(pid: number, options: ListOptions = {}): Promise<ProcessInfo[]> {
   const root = assertPid(pid);
+  const scope = new Scope(root, options.group);
   const snap = await snapshot();
-  if (!snap.list.some((p) => p.pid === root)) return [];
-  return descendants(snap.list, root)
+  scope.observe(snap.list);
+  const list = scope.rootPresent ? descendants(snap.list, root) : [];
+  const seen = new Set(list.map((p) => p.pid));
+  for (const p of scope.extras(snap.list)) {
+    if (seen.has(p.pid)) continue;
+    seen.add(p.pid);
+    list.push(p);
+  }
+  return list
     .filter((p) => p.pid !== snap.helperPid)
     .map(({ pid, ppid, name, state }) => ({ pid, ppid, name, state }));
+}
+
+/**
+ * What one kill() or listTree() call may touch besides the plain tree.
+ *
+ * Whether the root exists is decided once, on the first scan. If it was gone,
+ * it is never signalled or walked from later, since its pid may be reused.
+ *
+ * The group led by the root (Unix, `group: true`) is followed only while it is
+ * known to be the same group: the OS doesn't reuse a pid while a group with that
+ * id has members. Once a scan finds the group empty, or finds the pid of an
+ * absent root in use again, the group is dropped for the rest of the call.
+ */
+class Scope {
+  rootPresent = false;
+  private observed = false;
+  private group: number | undefined;
+
+  constructor(
+    readonly root: number,
+    group: boolean | undefined,
+  ) {
+    this.group = group && !IS_WIN ? root : undefined;
+  }
+
+  observe(list: RawProcess[]): void {
+    if (!this.observed) {
+      this.observed = true;
+      const row = list.find((p) => p.pid === this.root);
+      this.rootPresent = row ? isLiveEntry(row) : isAlive(this.root);
+      if (this.group !== undefined && !list.some((p) => p.pgid !== undefined)) {
+        throw new TreeKillError(
+          'group: true needs process group ids, and this system did not report any',
+          'ENOTSUP',
+          [],
+          [],
+        );
+      }
+    } else if (!this.rootPresent && list.some((p) => p.pid === this.root)) {
+      this.group = undefined;
+    }
+    if (this.group !== undefined && !list.some((p) => p.pgid === this.group)) this.group = undefined;
+  }
+
+  /** No process list at all (Windows taskkill fallback): treat the root as present. */
+  assumeRoot(): void {
+    this.observed = true;
+    this.rootPresent = true;
+  }
+
+  /**
+   * Group members and their children, minus the root itself and minus this
+   * process and its own children, which are never ours to kill through a group.
+   */
+  extras(list: RawProcess[]): RawProcess[] {
+    if (this.group === undefined) return [];
+    const mine = new Set([process.pid, ...descendants(list, process.pid).map((p) => p.pid)]);
+    return groupMembers(list, this.group).filter((p) => p.pid !== this.root && !mine.has(p.pid));
+  }
 }
 
 /** List all processes visible to the current user. */
@@ -128,16 +208,17 @@ function pending(
   skip: Set<number>,
   helperPid: number | undefined,
   started: Map<number, number | undefined>,
+  extras: RawProcess[] = [],
 ): number[] {
   const seen = new Set<number>();
   const order: number[] = [];
-  for (const r of roots) {
-    for (const p of descendants(list, r, started.get(r))) {
-      if (seen.has(p.pid) || skip.has(p.pid) || p.pid === helperPid || !isLiveEntry(p)) continue;
-      seen.add(p.pid);
-      order.push(p.pid);
-    }
-  }
+  const add = (p: RawProcess) => {
+    if (seen.has(p.pid) || skip.has(p.pid) || p.pid === helperPid || !isLiveEntry(p)) return;
+    seen.add(p.pid);
+    order.push(p.pid);
+  };
+  for (const r of roots) for (const p of descendants(list, r, started.get(r))) add(p);
+  for (const p of extras) add(p);
   return order.reverse();
 }
 
@@ -162,21 +243,26 @@ function resume(pid: number, stopped: Set<number>): void {
 /**
  * Stop the tree top down with SIGSTOP so nothing in it can fork, rescanning
  * until no new process shows up. Returns the tree children first, or null if
- * the root does not exist.
+ * there is nothing to kill.
  */
-async function freezeTree(root: number): Promise<{ order: number[]; stopped: Set<number> } | null> {
+async function freezeTree(scope: Scope): Promise<{ order: number[]; stopped: Set<number> } | null> {
+  const root = scope.root;
   const stopped = new Set<number>();
   let tree: number[] = [];
   try {
     for (let round = 0; round < 8; round++) {
       const snap = await snapshot();
-      if (round === 0 && !snap.list.some((p) => p.pid === root) && !isAlive(root)) return null;
-      tree = [
-        root,
-        ...descendants(snap.list, root)
-          .filter((p) => p.pid !== snap.helperPid && isLiveEntry(p))
-          .map((p) => p.pid),
-      ];
+      scope.observe(snap.list);
+      const extras = scope.extras(snap.list);
+      if (round === 0 && !scope.rootPresent && extras.length === 0) return null;
+      const below = scope.rootPresent ? descendants(snap.list, root) : [];
+      const seen = new Set<number>([root]);
+      tree = scope.rootPresent ? [root] : [];
+      for (const p of [...below, ...extras]) {
+        if (seen.has(p.pid) || p.pid === snap.helperPid || !isLiveEntry(p)) continue;
+        seen.add(p.pid);
+        tree.push(p.pid);
+      }
       const fresh = tree.filter((p) => !stopped.has(p));
       if (fresh.length === 0) break;
       for (const p of fresh) {
@@ -213,7 +299,8 @@ function taskkill(pid: number): Promise<boolean> {
  * parents. The tree is scanned again after signalling to catch processes that
  * were spawned in the meantime.
  *
- * Resolves with an empty result if pid no longer exists.
+ * Resolves with an empty result if pid no longer exists (and, with `group`,
+ * nothing is left in its process group).
  */
 export function kill(pid: number, options?: KillOptions): Promise<KillResult>;
 export function kill(pid: number, signal?: Signal, options?: KillOptions): Promise<KillResult>;
@@ -232,6 +319,7 @@ export async function kill(
     options = maybeOptions ?? {};
   }
   const { timeout, escalate = true } = options;
+  const scope = new Scope(root, options.group);
   if (timeout !== undefined && !(typeof timeout === 'number' && timeout >= 0 && Number.isFinite(timeout))) {
     throw new TypeError(`timeout must be a non-negative number, got ${String(timeout)}`);
   }
@@ -266,7 +354,7 @@ export async function kill(
 
   let first = true;
   if (freeze) {
-    const frozen = await freezeTree(root);
+    const frozen = await freezeTree(scope);
     if (frozen === null) return { pids: [], escalated: [] };
     try {
       for (const p of frozen.order) if (send(p, signal)) signaled.push(p);
@@ -287,17 +375,18 @@ export async function kill(
       if (!first) break;
       if (!IS_WIN) throw err;
       // No process list (PowerShell missing or blocked). Let taskkill walk the tree.
+      scope.assumeRoot();
       if (await taskkill(root)) signaled.push(root);
       done.add(root);
       break;
     }
-    if (first) {
-      const present = snap.list.some((p) => p.pid === root);
-      if (!present && !isAlive(root)) return { pids: [], escalated: [] };
-    }
+    scope.observe(snap.list);
+    const extras = scope.extras(snap.list);
+    if (first && !scope.rootPresent && extras.length === 0) return { pids: [], escalated: [] };
     remember(snap.list, [root]);
-    const order = pending(snap.list, [root, ...done], done, snap.helperPid, started);
-    if (first) order.push(root);
+    const roots = scope.rootPresent ? [root, ...done] : [...done];
+    const order = pending(snap.list, roots, done, snap.helperPid, started, extras);
+    if (first && scope.rootPresent) order.push(root);
     first = false;
     remember(snap.list, order);
     if (order.length === 0) break;
@@ -305,7 +394,7 @@ export async function kill(
   }
 
   if (timeout !== undefined) {
-    const escalated = await waitOrEscalate(root, signaled, timeout, escalate, send, errors, started);
+    const escalated = await waitOrEscalate(scope, signaled, timeout, escalate, send, errors, started);
     if (errors.length > 0) throw failure(errors, signaled);
     return { pids: signaled, escalated };
   }
@@ -331,7 +420,7 @@ async function waitFor(pids: number[], ms: number): Promise<number[]> {
 }
 
 async function waitOrEscalate(
-  root: number,
+  scope: Scope,
   signaled: number[],
   timeout: number,
   escalate: boolean,
@@ -339,6 +428,7 @@ async function waitOrEscalate(
   errors: PidError[],
   started: Map<number, number | undefined>,
 ): Promise<number[]> {
+  const root = scope.root;
   let alive = await waitFor(signaled, timeout);
   if (alive.length === 0) return [];
   if (!escalate) {
@@ -355,7 +445,11 @@ async function waitOrEscalate(
       const now = snap.list.find((p) => p.pid === pid);
       return now !== undefined && now.started === was;
     });
-    extra = pending(snap.list, [root, ...alive], new Set(), snap.helperPid, started).filter((p) => !alive.includes(p));
+    scope.observe(snap.list);
+    const roots = scope.rootPresent ? [root, ...alive] : alive;
+    extra = pending(snap.list, roots, new Set(), snap.helperPid, started, scope.extras(snap.list)).filter(
+      (p) => !alive.includes(p),
+    );
   } catch {
     // Keep going with what we know. Without a snapshot the pid reuse check above
     // is skipped, which is accepted: this only happens if PowerShell fails mid-kill.

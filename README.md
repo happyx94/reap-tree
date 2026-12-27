@@ -43,10 +43,11 @@ const { kill } = require('reap-tree');
 - `options.timeout`: wait up to this many ms for the tree to exit. Without it, `kill` resolves once the signals are sent.
 - `options.escalate`: SIGKILL leftovers when the timeout ends (default `true`). With `false`, it rejects with `code: 'ETIMEDOUT'`.
 - `options.freeze`: Unix only, see below.
+- `options.group`: Unix only. Also kill everything in the process group whose id is `pid`, see below.
 
 A pid that is already gone resolves with empty arrays. If some processes could not be signalled (usually `EPERM`), the rest of the tree is still handled and the promise rejects with a `TreeKillError` that has `code`, `errors` (`{ pid, error }[]`) and `pids`.
 
-`listTree(pid)` resolves to the descendants of `pid`, parents before children. Empty if the process has no children or does not exist.
+`listTree(pid, options?)` resolves to the descendants of `pid`, parents before children. Empty if the process has no children or does not exist. `options.group` works as for `kill`.
 
 `listProcesses()` resolves to every process the current user can see.
 
@@ -81,12 +82,34 @@ Differences from the originals:
 
 Processes can start new children while you kill them. On Unix, for SIGTERM, SIGKILL, SIGINT, SIGQUIT and SIGHUP, reap-tree first stops the tree with SIGSTOP (top down, rescanning until nothing new shows up), sends the signal children first, then sends SIGCONT so the signal is delivered. Pass `freeze: false` to skip this. On Windows the tree is rescanned once after killing; orphans keep their parent id there, so late children are still found.
 
+### Orphans and process groups
+
+If a process in the tree exits before its children, they get a new parent (init or a subreaper) and are no longer below `pid`. A shell script that runs `server &` and exits is the usual case. `kill` can't find them by walking parents.
+
+If you spawn the root with `detached: true`, it leads its own process group, and those orphans usually stay in it. Pass `group: true` to kill them too:
+
+```js
+const child = spawn('sh', ['-c', 'npm run dev'], { detached: true });
+// later
+await kill(child.pid, 'SIGTERM', { group: true, timeout: 5000 });
+```
+
+This works even after the root has exited, as long as something in the group is still running. The OS won't hand that pid to a new process while the group has members, so the group can't be confused with an unrelated one. If the group empties during the kill, reap-tree stops following it.
+
+Some limits:
+
+- Processes that called `setsid()` (most real daemons) leave the group. They are only caught if they are still below another process being killed.
+- Without `detached: true` the root doesn't lead a group, so `group: true` changes nothing.
+- Your own process and its children are always skipped.
+- If the system reports no group ids (a very old `ps`), it rejects with `code: 'ENOTSUP'` before signalling anything.
+- On Windows the option is ignored.
+
 ## Not covered
 
 - Windows has no signals. Any kill there terminates the process right away, like `taskkill /F`.
-- On Unix, a child that was orphaned before reap-tree saw it (its parent already exited) is reparented to init and is no longer part of the tree.
+- On Unix, a child that was orphaned before reap-tree saw it (its parent already exited) is reparented to init and is no longer part of the tree, unless you use `group: true` as above.
 - Processes owned by other users need the right permissions, same as `kill(1)`.
-- Process groups and sessions are not used. If you control the spawn, `detached: true` plus `process.kill(-pid)` is another option on Unix.
+- Sessions are not used. `process.kill(-pid)` signals a whole group in one call but skips the children-first order, the freeze and the timeout handling.
 
 ## License
 

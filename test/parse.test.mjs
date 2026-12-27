@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseProcStat, parsePs, parseWindowsList, descendants } from '../dist/esm/processes.js';
+import { parseProcStat, parsePs, parseWindowsList, descendants, groupMembers } from '../dist/esm/processes.js';
 
 test('parseProcStat handles spaces and parens in comm', () => {
   const p = parseProcStat('1234 (my (odd) name) S 99 1234 1234 0 -1 4194560 100 0 0 0');
-  assert.deepEqual(p, { pid: 1234, ppid: 99, name: 'my (odd) name', state: 'S' });
+  assert.deepEqual(p, { pid: 1234, ppid: 99, name: 'my (odd) name', state: 'S', pgid: 1234 });
   assert.equal(parseProcStat('garbage'), undefined);
 });
 
@@ -26,6 +26,41 @@ test('parsePs reads busybox output', () => {
 test('parsePs reads BSD/macOS output', () => {
   const out = '  PID  PPID STAT COMM\n    1     0 Ss   /sbin/launchd\n  501     1 S    /Applications/My App.app/Contents/MacOS/My App\n';
   assert.equal(parsePs(out)[1].name, '/Applications/My App.app/Contents/MacOS/My App');
+});
+
+test('parsePs reads a pgid column', () => {
+  const out = '  PID  PPID  PGID STAT COMMAND\n    1     0     1 Ss   init\n  700     1   650 S    sleep\n';
+  assert.deepEqual(parsePs(out), [
+    { pid: 1, ppid: 0, pgid: 1, state: 'Ss', name: 'init' },
+    { pid: 700, ppid: 1, pgid: 650, state: 'S', name: 'sleep' },
+  ]);
+});
+
+test('parsePs reads a BSD/macOS pgid column and drops pgid 0', () => {
+  const out = '  PID  PPID  PGID STAT COMM\n    0     0     0 Ss   kernel_task\n  501     1   501 S    /bin/zsh\n';
+  assert.deepEqual(parsePs(out), [
+    { pid: 0, ppid: 0, state: 'Ss', name: 'kernel_task' },
+    { pid: 501, ppid: 1, pgid: 501, state: 'S', name: '/bin/zsh' },
+  ]);
+});
+
+test('groupMembers finds orphans in the group, parents first', () => {
+  const list = [
+    { pid: 1, ppid: 0, pgid: 1, name: 'init', state: 'S' },
+    // 660 is a child of 655, listed first on purpose
+    { pid: 660, ppid: 655, pgid: 650, name: 'grandchild', state: 'S' },
+    { pid: 650, ppid: 1, pgid: 650, name: 'leader', state: 'S' },
+    // orphaned: parent exited, reparented to init, still in group 650
+    { pid: 655, ppid: 1, pgid: 650, name: 'orphan', state: 'S' },
+    // left the group (setsid) but still a child of an orphan
+    { pid: 670, ppid: 655, pgid: 670, name: 'daemon', state: 'S' },
+    { pid: 900, ppid: 1, pgid: 900, name: 'other', state: 'S' },
+  ];
+  const pids = groupMembers(list, 650).map((p) => p.pid);
+  assert.deepEqual([...pids].sort((a, b) => a - b), [650, 655, 660, 670]);
+  assert.ok(pids.indexOf(655) < pids.indexOf(660));
+  assert.ok(pids.indexOf(655) < pids.indexOf(670));
+  assert.deepEqual(groupMembers(list, 12345), []);
 });
 
 test('parsePs without a stat column', () => {
