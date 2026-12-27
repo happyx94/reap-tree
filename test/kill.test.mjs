@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { kill, listTree, TreeKillError } from '../dist/esm/index.js';
-import { spawnTree, waitDead, cleanup, isWin } from './helpers.mjs';
+import { spawnTree, waitDead, cleanup, track, isWin } from './helpers.mjs';
 
 after(cleanup);
 
@@ -110,7 +110,7 @@ function spawnOrphan(keepRoot, ignoreTerm = false) {
   const script = `(${trap}sleep 30 >/dev/null 2>&1 & echo $!)${keepRoot ? '; exec sleep 30' : ''}`;
   const child = spawn('sh', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise((r) => child.on('exit', r));
-  orphans.add(child.pid);
+  track(child.pid);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('sh never printed the orphan pid')), 10000);
     let buf = '';
@@ -120,7 +120,7 @@ function spawnOrphan(keepRoot, ignoreTerm = false) {
       if (i >= 0) {
         clearTimeout(timer);
         const orphan = Number(buf.slice(0, i));
-        orphans.add(orphan);
+        track(orphan);
         resolve({ root: child.pid, orphan, exited: withTimeout(exited, 'sh did not exit'), child });
       }
     });
@@ -134,16 +134,6 @@ function withTimeout(promise, message, ms = 10000) {
   return Promise.race([promise, t]).finally(() => clearTimeout(timer));
 }
 
-const orphans = new Set();
-after(() => {
-  for (const p of orphans) {
-    for (const sig of ['SIGCONT', 'SIGKILL']) {
-      try {
-        process.kill(p, sig);
-      } catch {}
-    }
-  }
-});
 
 /** Wait until the subshell that started the orphan has exited. */
 async function waitOrphaned(t) {
