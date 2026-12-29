@@ -53,6 +53,33 @@ A pid that is already gone resolves with empty arrays. If some processes could n
 
 Invalid pids (not a positive integer) reject with a `TypeError` before anything runs. Nothing is ever passed through a shell.
 
+### Sync versions
+
+`killSync`, `listTreeSync` and `listProcessesSync` take the same arguments and return the same results, but block instead of returning a promise. Where the async calls reject, these throw the same errors (`TypeError`, `TreeKillError`, `HelperTimeoutError`).
+
+Use them where nothing async can run, mainly a `process.on('exit')` handler. A promise started there never finishes, so `kill()` would stop before its first process list read:
+
+```js
+import { spawn } from 'node:child_process';
+import { killSync } from 'reap-tree';
+
+const server = spawn('node', ['server.js']);
+process.on('exit', () => {
+  if (server.pid) killSync(server.pid, 'SIGTERM', { timeout: 2000 });
+});
+// 'exit' doesn't run on Ctrl+C unless something calls process.exit()
+process.on('SIGINT', () => process.exit(130));
+```
+
+Things to know:
+
+- With `timeout` the thread is blocked until the tree exits, for up to that long plus up to 2 s after SIGKILL. Keep it short in exit handlers.
+- On Windows every scan starts PowerShell, so even without `timeout` a call usually blocks for a second or more.
+- The `ps` and PowerShell time limits are best effort here. A `ps` stuck in the kernel can block past them, and the tree stays stopped until it returns. If that worries you on macOS, pass `freeze: false`.
+- On macOS and BSD, children of your own process stay zombies while the thread is blocked, so the sync wait reads the process list about every 250 ms to see that they're gone.
+
+Elsewhere, prefer the async API.
+
 ## Moving from tree-kill or ps-tree
 
 Change the import and keep your code:

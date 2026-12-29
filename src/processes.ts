@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 
 export interface ProcessInfo {
@@ -29,7 +29,7 @@ export interface RawProcess extends ProcessInfo {
   pgid?: number;
 }
 
-interface Snapshot {
+export interface Snapshot {
   list: RawProcess[];
   /** pid of the helper process we spawned to build the list, if any. */
   helperPid?: number;
@@ -113,6 +113,39 @@ export function run(
   });
 }
 
+/**
+ * Blocking version of run(), for the sync API. spawnSync's own timeout is used:
+ * it sends SIGKILL but still waits for the helper to exit, so a helper stuck in
+ * the kernel can block past the limit. That is the price of no event loop.
+ */
+export function runSync(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  env: Record<string, string> = {},
+): { stdout: string; pid?: number } {
+  const r = spawnSync(file, args, {
+    maxBuffer: MAX_BUFFER,
+    windowsHide: true,
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, LC_ALL: 'C', LANG: 'C', ...env },
+  });
+  if (r.error) {
+    if ((r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') throw new HelperTimeoutError(file, timeoutMs);
+    throw r.error;
+  }
+  // busybox ps exits 1 on options it doesn't know; the caller tries the next set
+  if (r.status !== 0) {
+    throw Object.assign(new Error(`${file} exited with ${r.status ?? r.signal}`), {
+      status: r.status,
+      signal: r.signal,
+    });
+  }
+  return { stdout: String(r.stdout), pid: r.pid };
+}
+
 /** Parse the content of /proc/<pid>/stat. The comm field may contain spaces and parens. */
 export function parseProcStat(text: string): RawProcess | undefined {
   const open = text.indexOf('(');
@@ -172,6 +205,21 @@ async function fromProc(): Promise<Snapshot> {
       }
     }),
   );
+  if (list.length === 0) throw new Error('/proc has no readable process entries');
+  return { list };
+}
+
+function fromProcSync(): Snapshot {
+  const list: RawProcess[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const info = parseProcStat(readFileSync(`/proc/${entry}/stat`, 'utf8'));
+      if (info) list.push(info);
+    } catch {
+      // process exited while we were reading
+    }
+  }
   if (list.length === 0) throw new Error('/proc has no readable process entries');
   return { list };
 }
@@ -276,6 +324,25 @@ export async function fromPs(timeoutMs = psTimeoutMs): Promise<Snapshot> {
   throw lastError ?? new Error('ps returned no processes');
 }
 
+/** Blocking version of fromPs(). */
+export function fromPsSync(timeoutMs = psTimeoutMs): Snapshot {
+  let lastError: unknown;
+  for (let i = psAttempt; i < PS_ATTEMPTS.length; i++) {
+    try {
+      const { stdout, pid } = runSync('ps', PS_ATTEMPTS[i]!, timeoutMs, { TZ: 'UTC0' });
+      const list = parsePs(stdout);
+      if (list.length > 0) {
+        psAttempt = i;
+        return { list, helperPid: pid };
+      }
+    } catch (err) {
+      if (err instanceof HelperTimeoutError) throw err;
+      lastError = err;
+    }
+  }
+  throw lastError ?? new Error('ps returned no processes');
+}
+
 // Fixed script, never built from user input. Sent with -EncodedCommand so no
 // quoting rules apply. CreationDate is used to drop stale parent ids, since
 // Windows keeps ParentProcessId after the parent exits and pids get reused.
@@ -321,6 +388,21 @@ async function fromPowerShell(): Promise<Snapshot> {
   return { list, helperPid: res.pid };
 }
 
+function fromPowerShellSync(): Snapshot {
+  const encoded = Buffer.from(PS1, 'utf16le').toString('base64');
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
+  let res: { stdout: string; pid?: number };
+  try {
+    res = runSync('powershell.exe', args, POWERSHELL_TIMEOUT_MS);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    res = runSync('pwsh.exe', args, POWERSHELL_TIMEOUT_MS);
+  }
+  const list = parseWindowsList(res.stdout);
+  if (list.length === 0) throw new Error('PowerShell returned no processes');
+  return { list, helperPid: res.pid };
+}
+
 /**
  * True unless `now` (the row for the same pid in a newer scan) shows a
  * different creation time than `was`. Unknown on either side counts as same.
@@ -346,6 +428,39 @@ export async function snapshot(): Promise<Snapshot> {
     }
   }
   return fromPs();
+}
+
+let procReadable: boolean | undefined;
+
+/** Linux only: whether /proc can be read, so zombies can be told apart per pid. */
+export function procWorks(): boolean {
+  if (procReadable === undefined) {
+    try {
+      readFileSync('/proc/self/stat', 'utf8');
+      procReadable = true;
+    } catch {
+      procReadable = false;
+    }
+  }
+  return procReadable;
+}
+
+/** Blocking version of snapshot(), same sources in the same order. */
+export function snapshotSync(): Snapshot {
+  if (process.platform === 'win32') return fromPowerShellSync();
+  if (process.platform === 'linux' || process.platform === 'android') {
+    try {
+      return fromProcSync();
+    } catch {
+      const snap = fromPsSync();
+      for (const p of snap.list) {
+        delete p.started;
+        delete p.wallClock;
+      }
+      return snap;
+    }
+  }
+  return fromPsSync();
 }
 
 /**

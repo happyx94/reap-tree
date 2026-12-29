@@ -1,15 +1,18 @@
 import { constants } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   currentStart,
   descendants,
   groupMembers,
   HelperTimeoutError,
+  procWorks,
   sameStart,
   snapshot,
+  snapshotSync,
   type ProcessInfo,
   type RawProcess,
+  type Snapshot,
 } from './processes.js';
 
 export type { ProcessInfo } from './processes.js';
@@ -94,6 +97,71 @@ function assertSignal(signal: unknown): Signal {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+let sleepCell: Int32Array | undefined;
+/** Block the thread for ms. Atomics.wait works on Node's main thread. */
+function sleepSync(ms: number): void {
+  sleepCell ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+// The kill and list logic is written once, as generators that yield the steps
+// that need I/O. drive() runs them with promises, driveSync() blocks, so
+// kill() and killSync() behave the same.
+type Op = { op: 'snapshot' } | { op: 'sleep'; ms: number } | { op: 'taskkill'; pid: number };
+type Steps<T> = Generator<Op, T, unknown>;
+
+function* snapStep(): Steps<Snapshot> {
+  return (yield { op: 'snapshot' }) as Snapshot;
+}
+function* sleepStep(ms: number): Steps<void> {
+  yield { op: 'sleep', ms };
+}
+function* taskkillStep(pid: number): Steps<boolean> {
+  return (yield { op: 'taskkill', pid }) as boolean;
+}
+
+function perform(op: Op): Promise<unknown> {
+  if (op.op === 'snapshot') return snapshot();
+  if (op.op === 'sleep') return sleep(op.ms);
+  return taskkill(op.pid);
+}
+
+function performSync(op: Op): unknown {
+  if (op.op === 'snapshot') return snapshotSync();
+  if (op.op === 'sleep') return sleepSync(op.ms);
+  return taskkillSync(op.pid);
+}
+
+async function drive<T>(steps: Steps<T>): Promise<T> {
+  let r = steps.next();
+  while (!r.done) {
+    let value: unknown;
+    try {
+      value = await perform(r.value);
+    } catch (err) {
+      r = steps.throw(err);
+      continue;
+    }
+    r = steps.next(value);
+  }
+  return r.value;
+}
+
+function driveSync<T>(steps: Steps<T>): T {
+  let r = steps.next();
+  while (!r.done) {
+    let value: unknown;
+    try {
+      value = performSync(r.value);
+    } catch (err) {
+      r = steps.throw(err);
+      continue;
+    }
+    r = steps.next(value);
+  }
+  return r.value;
+}
+
 function isZombie(pid: number): boolean {
   if (!IS_LINUX) return false;
   try {
@@ -137,9 +205,21 @@ function isLiveEntry(p: ProcessInfo): boolean {
  * lists the process group led by pid (see KillOptions.group).
  */
 export async function listTree(pid: number, options: ListOptions = {}): Promise<ProcessInfo[]> {
+  return drive(listSteps(pid, options));
+}
+
+/**
+ * Blocking version of listTree(). Same result, but the thread waits for ps or
+ * PowerShell instead of the event loop.
+ */
+export function listTreeSync(pid: number, options: ListOptions = {}): ProcessInfo[] {
+  return driveSync(listSteps(pid, options));
+}
+
+function* listSteps(pid: number, options: ListOptions): Steps<ProcessInfo[]> {
   const root = assertPid(pid);
   const scope = new Scope(root, options.group);
-  const snap = await snapshot();
+  const snap = yield* snapStep();
   scope.observe(snap.list);
   const list = scope.rootPresent ? descendants(snap.list, root) : [];
   const seen = new Set(list.map((p) => p.pid));
@@ -214,7 +294,15 @@ class Scope {
 
 /** List all processes visible to the current user. */
 export async function listProcesses(): Promise<ProcessInfo[]> {
-  const snap = await snapshot();
+  return publicList(await snapshot());
+}
+
+/** Blocking version of listProcesses(). */
+export function listProcessesSync(): ProcessInfo[] {
+  return publicList(snapshotSync());
+}
+
+function publicList(snap: Snapshot): ProcessInfo[] {
   return snap.list
     .filter((p) => p.pid !== snap.helperPid)
     .map(({ pid, ppid, name, state }) => ({ pid, ppid, name, state }));
@@ -268,17 +356,17 @@ function resume(pid: number, stopped: Set<number>, started: Map<number, number |
  * until no new process shows up. Returns the tree children first, or null if
  * there is nothing to kill.
  */
-async function freezeTree(
+function* freezeTree(
   scope: Scope,
   started: Map<number, number | undefined>,
   remember: (list: RawProcess[], pids: number[]) => void,
-): Promise<{ order: number[]; stopped: Set<number> } | null> {
+): Steps<{ order: number[]; stopped: Set<number> } | null> {
   const root = scope.root;
   const stopped = new Set<number>();
   let tree: number[] = [];
   try {
     for (let round = 0; round < 8; round++) {
-      const snap = await snapshot();
+      const snap = yield* snapStep();
       scope.observe(snap.list);
       const extras = scope.extras(snap.list);
       if (round === 0 && !scope.rootPresent && extras.length === 0) return null;
@@ -328,6 +416,16 @@ function taskkill(pid: number): Promise<boolean> {
   });
 }
 
+function taskkillSync(pid: number): boolean {
+  try {
+    execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    return true;
+  } catch (err) {
+    if ((err as { status?: unknown }).status === 128) return false;
+    throw err;
+  }
+}
+
 /**
  * Kill pid and every process below it. Children are signalled before their
  * parents. The tree is scanned again after signalling to catch processes that
@@ -343,6 +441,31 @@ export async function kill(
   signalOrOptions?: Signal | KillOptions,
   maybeOptions?: KillOptions,
 ): Promise<KillResult> {
+  return drive(killSteps(false, pid, signalOrOptions, maybeOptions));
+}
+
+/**
+ * Blocking version of kill(), for places that can't wait for a promise, such
+ * as a process.on('exit') handler. Same arguments, same result, throws where
+ * kill() rejects. With `timeout` the thread is blocked for up to that long
+ * (plus up to 2 s after SIGKILL), so keep it short in exit handlers.
+ */
+export function killSync(pid: number, options?: KillOptions): KillResult;
+export function killSync(pid: number, signal?: Signal, options?: KillOptions): KillResult;
+export function killSync(
+  pid: number,
+  signalOrOptions?: Signal | KillOptions,
+  maybeOptions?: KillOptions,
+): KillResult {
+  return driveSync(killSteps(true, pid, signalOrOptions, maybeOptions));
+}
+
+function* killSteps(
+  sync: boolean,
+  pid: number,
+  signalOrOptions?: Signal | KillOptions,
+  maybeOptions?: KillOptions,
+): Steps<KillResult> {
   const root = assertPid(pid);
   let signal: Signal = 'SIGTERM';
   let options: KillOptions = {};
@@ -392,9 +515,9 @@ export async function kill(
 
   let first = true;
   if (freeze) {
-    let frozen: Awaited<ReturnType<typeof freezeTree>> | undefined;
+    let frozen: { order: number[]; stopped: Set<number> } | null | undefined;
     try {
-      frozen = await freezeTree(scope, started, remember);
+      frozen = yield* freezeTree(scope, started, remember);
     } catch (err) {
       // The helper hung before any tree was known. freezeTree has resumed what
       // it stopped; try once more without freezing.
@@ -417,15 +540,15 @@ export async function kill(
   // keeps the parent id of orphans, so one rescan finds those too.
   const rounds = IS_WIN ? 2 : 5;
   for (let round = 0; round < rounds; round++) {
-    let snap: Awaited<ReturnType<typeof snapshot>>;
+    let snap: Snapshot;
     try {
-      snap = await snapshot();
+      snap = yield* snapStep();
     } catch (err) {
       if (!first) break;
       if (!IS_WIN) throw err;
       // No process list (PowerShell missing or blocked). Let taskkill walk the tree.
       scope.assumeRoot();
-      if (await taskkill(root)) signaled.push(root);
+      if (yield* taskkillStep(root)) signaled.push(root);
       done.add(root);
       break;
     }
@@ -443,7 +566,19 @@ export async function kill(
   }
 
   if (timeout !== undefined) {
-    const escalated = await waitOrEscalate(scope, signaled, timeout, escalate, send, errors, started, remember);
+    // Linux tells zombies apart through /proc; without it, scan like macOS
+    const zombieScan = { on: sync && !IS_WIN && (!IS_LINUX || !procWorks()) };
+    const escalated = yield* waitOrEscalate(
+      scope,
+      signaled,
+      timeout,
+      escalate,
+      send,
+      errors,
+      started,
+      remember,
+      zombieScan,
+    );
     if (errors.length > 0) throw failure(errors, signaled);
     return { pids: signaled, escalated };
   }
@@ -458,18 +593,50 @@ function failure(errors: PidError[], pids: number[]): TreeKillError {
   return new TreeKillError(`could not signal pid ${list}: ${first.error.message}`, code, errors, pids);
 }
 
-async function waitFor(pids: number[], ms: number, started: Map<number, number | undefined>): Promise<number[]> {
+/**
+ * Wait until every pid has exited or ms have passed. Returns the ones still
+ * running.
+ *
+ * `zombieScan` is for the sync API on macOS and BSD: our own children that
+ * exited stay zombies until the event loop reaps them, which can't happen while
+ * the thread is blocked, and only Linux can tell a zombie apart cheaply. So
+ * every 10th poll, and once more at the end, the process list is read and
+ * zombies count as gone. A helper that times out turns the scan off for the
+ * rest of the wait, so one stuck ps can't stretch it again and again.
+ */
+function* waitFor(
+  pids: number[],
+  ms: number,
+  started: Map<number, number | undefined>,
+  zombieScan: { on: boolean } = { on: false },
+): Steps<number[]> {
   const deadline = Date.now() + ms;
   const running = (pid: number) => isAlive(pid) && sameProcess(pid, started.get(pid));
+  const scan = function* (list: number[]): Steps<number[]> {
+    let snap: Snapshot;
+    try {
+      snap = yield* snapStep();
+    } catch (err) {
+      if (err instanceof HelperTimeoutError) zombieScan.on = false;
+      return list;
+    }
+    return list.filter((pid) => {
+      const row = snap.list.find((p) => p.pid === pid);
+      return row !== undefined && isLiveEntry(row) && sameStart(started.get(pid), row);
+    });
+  };
   let alive = pids.filter(running);
+  let polls = 0;
   while (alive.length > 0 && Date.now() < deadline) {
-    await sleep(Math.min(POLL_MS, Math.max(1, deadline - Date.now())));
+    yield* sleepStep(Math.min(POLL_MS, Math.max(1, deadline - Date.now())));
     alive = alive.filter(running);
+    if (zombieScan.on && alive.length > 0 && ++polls % 10 === 0) alive = yield* scan(alive);
   }
+  if (zombieScan.on && alive.length > 0) alive = yield* scan(alive);
   return alive;
 }
 
-async function waitOrEscalate(
+function* waitOrEscalate(
   scope: Scope,
   signaled: number[],
   timeout: number,
@@ -478,9 +645,10 @@ async function waitOrEscalate(
   errors: PidError[],
   started: Map<number, number | undefined>,
   remember: (list: RawProcess[], pids: number[]) => void,
-): Promise<number[]> {
+  zombieScan: { on: boolean },
+): Steps<number[]> {
   const root = scope.root;
-  let alive = await waitFor(signaled, timeout, started);
+  let alive = yield* waitFor(signaled, timeout, started, zombieScan);
   if (alive.length === 0) return [];
   if (!escalate) {
     throw new TreeKillError(`processes still running after ${timeout} ms: ${alive.join(', ')}`, 'ETIMEDOUT', [], alive);
@@ -488,7 +656,7 @@ async function waitOrEscalate(
   // Pick up anything spawned during the wait, then SIGKILL children first.
   let extra: number[] = [];
   try {
-    const snap = await snapshot();
+    const snap = yield* snapStep();
     // Drop pids that exited during the wait and now belong to a newer process.
     alive = alive.filter((pid) => {
       const was = started.get(pid);
@@ -515,12 +683,12 @@ async function waitOrEscalate(
   }
   if (IS_WIN && alive.includes(root) && isAlive(root)) {
     try {
-      await taskkill(root);
+      yield* taskkillStep(root);
     } catch (err) {
       errors.push({ pid: root, error: err as Error });
     }
   }
-  alive = await waitFor(escalated, KILL_GRACE_MS, started);
+  alive = yield* waitFor(escalated, KILL_GRACE_MS, started, zombieScan);
   if (alive.length > 0) {
     throw new TreeKillError(`processes survived SIGKILL: ${alive.join(', ')}`, 'ETIMEDOUT', [], alive);
   }

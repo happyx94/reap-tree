@@ -1,4 +1,4 @@
-import { kill, listTree, TreeKillError, type KillResult, type ProcessInfo } from 'reap-tree';
+import { kill, killSync, listTree, listTreeSync, listProcessesSync, TreeKillError, type KillResult, type ProcessInfo } from 'reap-tree';
 import treeKill from 'reap-tree/compat/tree-kill';
 import psTree, { type PsTreeChild } from 'reap-tree/compat/ps-tree';
 
@@ -13,4 +13,8 @@ treeKill(1, (err) => {});
 psTree(1, (err, children: readonly PsTreeChild[]) => {});
 const p: Promise<PsTreeChild[]> = psTree('1');
 const e: TreeKillError | undefined = undefined;
-void [r, r2, r3, l, l2, p, e];
+const s1: KillResult = killSync(1, 'SIGTERM', { timeout: 10 });
+const s2: KillResult = killSync(1, { group: true });
+const s3: ProcessInfo[] = listTreeSync(1, { group: true });
+const s4: ProcessInfo[] = listProcessesSync();
+void [r, r2, r3, l, l2, p, e, s1, s2, s3, s4];

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- New `killSync()`, `listTreeSync()` and `listProcessesSync()`. Same arguments and results as the async calls, but they block, so they work in a `process.on('exit')` handler where a promise never settles. They throw `TypeError`, `TreeKillError` or `HelperTimeoutError` where the async calls reject.
+- The kill and list logic is shared between both versions, so pid reuse checks, the freeze, process groups and escalation behave the same.
+- macOS, BSD, and Linux without a readable `/proc`: the sync wait reads the process list every 10th poll and at the end, since our own children stay zombies until the event loop reaps them. A helper timeout turns that off for the rest of the call.
+- The sync helpers use `spawnSync` with the same time limits. A helper stuck in the kernel can block past the limit there, unlike the async version. On Windows each scan starts PowerShell, so a sync call usually blocks for a second or more.
+
 ## 0.2.2
 
 - Unix: pid reuse is now caught the way it already was on Windows. Start times are read from `/proc` (Linux) and `ps -o lstart` (macOS and BSD), so the rescans and the SIGKILL escalation no longer signal a pid that exited and went to an unrelated process, or walk into that process's children. macOS times are wall clock and only compared for equality.
