@@ -16,6 +16,12 @@ test('CommonJS entry points load', () => {
 
   const psTree = require('reap-tree/compat/ps-tree');
   assert.equal(typeof psTree, 'function');
+
+  assert.equal(typeof main.killPort, 'function');
+  assert.equal(typeof main.pidsOnPort, 'function');
+  const killPort = require('reap-tree/compat/kill-port');
+  assert.equal(typeof killPort, 'function');
+  assert.equal(killPort.default, killPort);
 });
 
 test('ESM entry points load', async () => {
@@ -23,4 +29,5 @@ test('ESM entry points load', async () => {
   assert.equal(typeof main.kill, 'function');
   assert.equal(typeof (await import('reap-tree/compat/tree-kill')).default, 'function');
   assert.equal(typeof (await import('reap-tree/compat/ps-tree')).default, 'function');
+  assert.equal(typeof (await import('reap-tree/compat/kill-port')).default, 'function');
 });

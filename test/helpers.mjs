@@ -8,7 +8,7 @@ const fixture = fileURLToPath(new URL('./fixtures/tree.cjs', import.meta.url));
 const live = new Map();
 const isWindows = process.platform === 'win32';
 
-async function remember(pids) {
+export async function remember(pids) {
   const snap = isWindows ? await snapshot() : { list: [] };
   for (const p of pids) live.set(p, snap.list.find((r) => r.pid === p)?.started);
 }

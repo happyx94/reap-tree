@@ -1,6 +1,8 @@
 import { kill, killSync, listTree, listTreeSync, listProcessesSync, TreeKillError, type KillResult, type ProcessInfo } from 'reap-tree';
 import treeKill from 'reap-tree/compat/tree-kill';
 import psTree, { type PsTreeChild } from 'reap-tree/compat/ps-tree';
+import killPortCompat from 'reap-tree/compat/kill-port';
+import { killPort, pidsOnPort, PortOwnerError, type KillPortResult } from 'reap-tree';
 
 const r: Promise<KillResult> = kill(1, 'SIGTERM', { timeout: 10, escalate: false, freeze: true });
 const r2: Promise<KillResult> = kill(1, { timeout: 10 });
@@ -17,4 +19,10 @@ const s1: KillResult = killSync(1, 'SIGTERM', { timeout: 10 });
 const s2: KillResult = killSync(1, { group: true });
 const s3: ProcessInfo[] = listTreeSync(1, { group: true });
 const s4: ProcessInfo[] = listProcessesSync();
-void [r, r2, r3, l, l2, p, e, s1, s2, s3, s4];
+const k1: Promise<KillPortResult> = killPort(3000);
+const k2: Promise<KillPortResult> = killPort(3000, { protocol: 'tcp', timeout: 100, escalate: false });
+const k3: Promise<KillPortResult> = killPort(3000, 'SIGINT');
+const o1: Promise<number[]> = pidsOnPort(53, { protocol: 'udp' });
+const pe: PortOwnerError | undefined = undefined;
+const kc = killPortCompat(3000, 'udp', 'SIGTERM').then((r) => r.pids);
+void [r, r2, r3, l, l2, p, e, s1, s2, s3, s4, k1, k2, k3, o1, pe, kc];

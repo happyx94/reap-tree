@@ -15,8 +15,11 @@ import {
   type Snapshot,
 } from './processes.js';
 
+import { assertPort, assertProtocol, portOwners, type PortOptions } from './ports.js';
+
 export type { ProcessInfo } from './processes.js';
 export { HelperTimeoutError } from './processes.js';
+export { PortOwnerError, type PortOptions, type Protocol } from './ports.js';
 
 export type Signal = NodeJS.Signals | number;
 
@@ -693,6 +696,99 @@ function* waitOrEscalate(
     throw new TreeKillError(`processes survived SIGKILL: ${alive.join(', ')}`, 'ETIMEDOUT', [], alive);
   }
   return escalated;
+}
+
+export interface KillPortResult {
+  /** The processes that held the port. Their trees were killed. */
+  owners: number[];
+  /** Every pid that was signalled, each owner's tree children first. */
+  pids: number[];
+  /** Pids that were still alive at the timeout and got SIGKILL. */
+  escalated: number[];
+}
+
+/**
+ * Pids that listen on a local TCP port (or, with `protocol: 'udp'`, are bound
+ * to a UDP port), lowest first. Empty if the port is free. Rejects with a
+ * `PortOwnerError` (code EACCES) if the port is taken by a process this user
+ * can't see.
+ */
+export async function pidsOnPort(port: number, options: PortOptions | null = {}): Promise<number[]> {
+  const p = assertPort(port);
+  return portOwners(p, assertProtocol((options ?? {}).protocol));
+}
+
+/**
+ * Kill whatever holds a local port, with everything it started. Each owner's
+ * tree goes through kill() with the same signal and options. Resolves with
+ * empty arrays if the port is free. Owners that are the calling process or
+ * one of its parents are skipped, since their trees contain the caller.
+ */
+export function killPort(port: number, options?: KillOptions & PortOptions): Promise<KillPortResult>;
+export function killPort(port: number, signal?: Signal, options?: KillOptions & PortOptions): Promise<KillPortResult>;
+export async function killPort(
+  port: number,
+  signalOrOptions?: Signal | (KillOptions & PortOptions),
+  maybeOptions?: KillOptions & PortOptions,
+): Promise<KillPortResult> {
+  const p = assertPort(port);
+  let signal: Signal = 'SIGTERM';
+  let options: KillOptions & PortOptions;
+  if (typeof signalOrOptions === 'object' && signalOrOptions !== null) {
+    options = signalOrOptions;
+  } else {
+    if (signalOrOptions !== undefined) signal = assertSignal(signalOrOptions);
+    options = maybeOptions ?? {};
+  }
+  const protocol = assertProtocol(options.protocol);
+  const { protocol: _ignored, ...killOptions } = options;
+  if (
+    killOptions.timeout !== undefined &&
+    !(typeof killOptions.timeout === 'number' && killOptions.timeout >= 0 && Number.isFinite(killOptions.timeout))
+  ) {
+    throw new TypeError(`timeout must be a non-negative number, got ${String(killOptions.timeout)}`);
+  }
+  let owners = await portOwners(p, protocol);
+  if (owners.length > 0) {
+    // Never take down the caller: skip it and its parents, whose trees contain it.
+    const mine = new Set([process.pid]);
+    try {
+      const { list } = await snapshot();
+      const byPid = new Map(list.map((r) => [r.pid, r]));
+      for (let cur = byPid.get(process.pid); cur && cur.ppid > 0 && !mine.has(cur.ppid); cur = byPid.get(cur.ppid)) {
+        mine.add(cur.ppid);
+      }
+    } catch {
+      // without a process list only the caller itself is known
+      if (process.ppid > 0) mine.add(process.ppid);
+    }
+    owners = owners.filter((pid) => !mine.has(pid));
+  }
+  const pids: number[] = [];
+  const escalated: number[] = [];
+  const errors: PidError[] = [];
+  let firstError: unknown;
+  // in parallel, so several owners share one timeout
+  const results = await Promise.allSettled(owners.map((owner) => kill(owner, signal, killOptions)));
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      for (const x of r.value.pids) if (!pids.includes(x)) pids.push(x);
+      for (const x of r.value.escalated) if (!escalated.includes(x)) escalated.push(x);
+    } else {
+      const err = r.reason;
+      if (err instanceof TreeKillError) {
+        errors.push(...err.errors);
+        for (const x of err.pids) if (!pids.includes(x)) pids.push(x);
+      }
+      firstError ??= err;
+    }
+  }
+  if (firstError !== undefined) {
+    if (!(firstError instanceof TreeKillError)) throw firstError;
+    if (errors.length === 0) throw firstError;
+    throw failure(errors, pids);
+  }
+  return { owners, pids, escalated };
 }
 
 export default kill;

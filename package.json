@@ -1,7 +1,7 @@
 {
   "name": "reap-tree",
-  "version": "0.3.0",
-  "description": "Kill a process and all of its descendants, or list them. Zero dependencies. Drop-in replacement for tree-kill and ps-tree.",
+  "version": "0.4.0",
+  "description": "Kill a process and all of its descendants, or whatever holds a port. Zero dependencies. Drop-in replacement for tree-kill, ps-tree and kill-port.",
   "keywords": [
     "tree-kill",
     "ps-tree",
@@ -14,7 +14,10 @@
     "taskkill",
     "sigterm",
     "windows",
-    "alpine"
+    "alpine",
+    "kill-port",
+    "port",
+    "lsof"
   ],
   "license": "Apache-2.0",
   "author": "Lu Labs",
@@ -61,6 +64,16 @@
         "default": "./compat/ps-tree.cjs"
       }
     },
+    "./compat/kill-port": {
+      "import": {
+        "types": "./dist/esm/compat/kill-port.d.ts",
+        "default": "./dist/esm/compat/kill-port.js"
+      },
+      "require": {
+        "types": "./compat/kill-port.d.cts",
+        "default": "./compat/kill-port.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -70,6 +83,9 @@
       ],
       "compat/ps-tree": [
         "./compat/ps-tree.d.cts"
+      ],
+      "compat/kill-port": [
+        "./compat/kill-port.d.cts"
       ]
     }
   },

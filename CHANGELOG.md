@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- New `killPort(port, signal, options)`. Kills whatever listens on a local TCP port (or is bound to a UDP port with `protocol: 'udp'`) and everything it started, through `kill()`, so timeouts, escalation and the freeze work as usual. Resolves with `{ owners, pids, escalated }`; a free port resolves empty. Several owners are killed in parallel. Owners that are the calling process or one of its parents are skipped.
+- New `pidsOnPort(port, options)` to just look up the owners.
+- Linux reads `/proc/net` and `/proc/<pid>/fd` directly, with `lsof` as fallback. A port that is in use by a process this user can't see rejects with `PortOwnerError` (`code: 'EACCES'`). macOS and BSD use `lsof`, keeping only sockets whose local port matches. Windows uses `Get-NetTCPConnection`/`Get-NetUDPEndpoint` and falls back to `netstat -ano`, matching listeners by their `:0` foreign address so a translated state column doesn't matter.
+- New `reap-tree/compat/kill-port`, a drop-in for the kill-port package with the same defaults and error messages. It matches only the exact local port, kills the owner's whole tree and never runs a shell.
+
 ## 0.3.0
 
 - New `killSync()`, `listTreeSync()` and `listProcessesSync()`. Same arguments and results as the async calls, but they block, so they work in a `process.on('exit')` handler where a promise never settles. They throw `TypeError`, `TreeKillError` or `HelperTimeoutError` where the async calls reject.

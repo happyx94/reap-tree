@@ -1,6 +1,6 @@
 # reap-tree
 
-Kill a process and everything it started, or list its descendants. Linux, macOS, Windows. No dependencies.
+Kill a process and everything it started, list its descendants, or free a port. Linux, macOS, Windows. No dependencies.
 
 reap-tree by Lu Labs, maintained by @happyx94
 
@@ -80,7 +80,29 @@ Things to know:
 
 Elsewhere, prefer the async API.
 
-## Moving from tree-kill or ps-tree
+### Ports
+
+`killPort(port, signal = 'SIGTERM', options?)` kills whatever listens on a local TCP port, together with everything it started. Each owner goes through `kill()`, so `timeout`, `escalate`, `freeze` and `group` work the same. It resolves with `{ owners, pids, escalated }`, where `owners` are the processes that held the port. A free port resolves with empty arrays.
+
+`pidsOnPort(port, options?)` only looks and resolves to the owning pids, lowest first.
+
+```js
+import { killPort, pidsOnPort } from 'reap-tree';
+
+await pidsOnPort(3000); // [4312]
+await killPort(3000, { timeout: 5000 }); // SIGTERM, then SIGKILL after 5 s
+await killPort(5353, 'SIGKILL', { protocol: 'udp' });
+```
+
+- `options.protocol`: `'tcp'` (default) matches listening sockets, `'udp'` matches bound sockets.
+- Only the owner and what it started are killed, not its parent. If `npm run dev` started a server on the port, the server goes and npm notices on its own.
+- Owners that are the calling process or one of its parents are skipped, since killing their tree would kill the caller.
+- On Windows the System process (pid 4) can hold ports for `http.sys` services, such as 80 or 445. It is reported, and killing it fails with `EPERM`.
+- Another user's process: on Linux a port that is in use but has no visible owner rejects with a `PortOwnerError` (`code: 'EACCES'`). With `lsof` (macOS, other Unix) such a port reads as free unless you run as root. Windows shows every owner, and the kill then fails with `EPERM` like any other `kill()`.
+- Linux reads `/proc/net` and `/proc/<pid>/fd` and needs no tools. macOS and other Unix use `lsof`. Windows runs a fixed PowerShell script with `Get-NetTCPConnection` and `Get-NetUDPEndpoint`, or `netstat -ano` if those are missing. No shell command is ever built from your input.
+- Invalid ports (not an integer from 1 to 65535) reject with a `TypeError`.
+
+## Moving from tree-kill, ps-tree or kill-port
 
 Change the import and keep your code:
 
@@ -92,6 +114,10 @@ treeKill(pid, 'SIGKILL', (err) => {});
 // const psTree = require('ps-tree');
 const psTree = require('reap-tree/compat/ps-tree');
 psTree(pid, (err, children) => {}); // [{ PPID, PID, STAT, COMMAND }]
+
+// const killPort = require('kill-port');
+const killPort = require('reap-tree/compat/kill-port');
+await killPort(3000); // same defaults: tcp, SIGKILL
 ```
 
 Differences from the originals:
@@ -100,6 +126,10 @@ Differences from the originals:
 - ps-tree needed `wmic`, which is gone from Windows 11 24H2 and the `windows-2025` runners. This uses PowerShell's `Get-CimInstance` instead.
 - ps-tree walked rows in `ps` order and could miss a child listed before its parent. Here every descendant is found and parents come first.
 - `psTree(pid)` without a callback returns a promise instead of throwing.
+- kill-port matched port numbers loosely and could hit connected clients or a port like 30000 when you asked for 3000. The compat version matches the exact local port, and only listeners for TCP.
+- kill-port signalled only the process on the port. The compat version also kills everything that process started.
+- kill-port built shell commands from `lsof` or `netstat` output. Here nothing runs through a shell, and Linux needs neither `lsof` nor `fuser`.
+- kill-port resolved with the output of its kill command. The compat version resolves with `{ stdout: '', stderr: '', cmd: '', code: 0, pids }`. Bad ports still reject with `Invalid port number provided` and a free port with `No process running on port`. The signal argument and the protocol check (`Invalid protocol provided`) follow kill-port's current source, which isn't on npm yet.
 
 ## How it works
 
