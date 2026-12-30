@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { readdir, readFile, readlink } from 'node:fs/promises';
 import { HelperTimeoutError } from './processes.js';
@@ -199,6 +200,23 @@ async function fromLsof(port: number, protocol: Protocol): Promise<number[]> {
   return pids;
 }
 
+/** Rows of Windows netstat -ano output that are listening (TCP) or bound (UDP) sockets. */
+function netstatRows(stdout: string, protocol: Protocol): { port: number; pid: number }[] {
+  const rows: { port: number; pid: number }[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols[0]?.toLowerCase() !== protocol) continue;
+    // a translated state name may contain spaces; the pid is always last
+    if (cols.length < (protocol === 'tcp' ? 5 : 4)) continue;
+    const local = /:(\d+)$/.exec(cols[1]!);
+    if (!local) continue;
+    if (protocol === 'tcp' && !/:0$/.test(cols[2]!)) continue;
+    const pid = cols[cols.length - 1]!;
+    rows.push({ port: Number(local[1]), pid: /^[1-9]\d*$/.test(pid) ? Number(pid) : 0 });
+  }
+  return rows;
+}
+
 /**
  * Windows netstat -ano lines whose local address ends in :port. TCP rows must
  * have a foreign address of port 0, which is how a listening socket shows up
@@ -206,18 +224,13 @@ async function fromLsof(port: number, protocol: Protocol): Promise<number[]> {
  */
 export function parseNetstat(stdout: string, port: number, protocol: Protocol): number[] {
   const out = new Set<number>();
-  for (const line of stdout.split(/\r?\n/)) {
-    const cols = line.trim().split(/\s+/);
-    if (cols[0]?.toLowerCase() !== protocol) continue;
-    // a translated state name may contain spaces; the pid is always last
-    if (cols.length < (protocol === 'tcp' ? 5 : 4)) continue;
-    const local = /:(\d+)$/.exec(cols[1]!);
-    if (!local || Number(local[1]) !== port) continue;
-    if (protocol === 'tcp' && !/:0$/.test(cols[2]!)) continue;
-    const pid = cols[cols.length - 1]!;
-    if (/^[1-9]\d*$/.test(pid)) out.add(Number(pid));
-  }
+  for (const row of netstatRows(stdout, protocol)) if (row.port === port && row.pid > 0) out.add(row.pid);
   return [...out].sort((a, b) => a - b);
+}
+
+/** Every local port in netstat -ano output with a listening (TCP) or bound (UDP) socket. */
+export function parseNetstatPorts(stdout: string, protocol: Protocol): Set<number> {
+  return new Set(netstatRows(stdout, protocol).map((r) => r.port));
 }
 
 function windowsScript(port: number, protocol: Protocol): string {
@@ -235,28 +248,80 @@ function windowsScript(port: number, protocol: Protocol): string {
   ].join('\n');
 }
 
-async function fromWindows(port: number, protocol: Protocol): Promise<number[]> {
-  const encoded = Buffer.from(windowsScript(port, protocol), 'utf16le').toString('base64');
+function windowsPortsScript(protocol: Protocol): string {
+  const get =
+    protocol === 'tcp'
+      ? 'Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue'
+      : 'Get-NetUDPEndpoint -ErrorAction SilentlyContinue';
+  return [
+    '$ErrorActionPreference = "Stop"',
+    `@(${get}) | ForEach-Object { $_.LocalPort } | Sort-Object -Unique`,
+    'exit 0',
+  ].join('\n');
+}
+
+async function runPowerShell(script: string): Promise<string | undefined> {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
   const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
   for (const file of ['powershell.exe', 'pwsh.exe']) {
     try {
       const res = await capture(file, args, POWERSHELL_TIMEOUT_MS);
-      if (res.code === 0) return parsePidLines(res.stdout);
-      break; // the cmdlets are missing or failed; netstat below
+      if (res.code === 0) return res.stdout;
+      return undefined; // the cmdlets are missing or failed; netstat instead
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
   }
+  return undefined;
+}
+
+async function netstatOutput(protocol: Protocol): Promise<string> {
   const res = await capture('netstat.exe', ['-ano', '-p', protocol === 'tcp' ? 'TCP' : 'UDP'], HELPER_TIMEOUT_MS);
   if (res.code !== 0) throw new Error(`netstat exited with ${res.code}`);
   const v6 = await capture('netstat.exe', ['-ano', '-p', protocol === 'tcp' ? 'TCPv6' : 'UDPv6'], HELPER_TIMEOUT_MS);
-  return [...new Set([...parseNetstat(res.stdout, port, protocol), ...parseNetstat(v6.stdout, port, protocol)])].sort(
-    (a, b) => a - b,
-  );
+  return `${res.stdout}\n${v6.stdout}`;
+}
+
+/**
+ * @internal Windows only: every local port that has a listening (TCP) or
+ * bound (UDP) socket, from one PowerShell or netstat call. The CLI uses it to
+ * skip the per-port lookup for free ports.
+ */
+export async function windowsBusyPorts(protocol: Protocol): Promise<Set<number>> {
+  if (process.platform !== 'win32') throw Object.assign(new Error('windowsBusyPorts is Windows only'), { code: 'ENOTSUP' });
+  const out = await runPowerShell(windowsPortsScript(protocol));
+  // the script prints one port per line, same shape as the pid lines
+  if (out !== undefined) return new Set(parsePidLines(out));
+  return parseNetstatPorts(await netstatOutput(protocol), protocol);
+}
+
+interface BusyPorts {
+  protocol: Protocol;
+  busy: Set<number>;
+}
+
+const busyPorts = new AsyncLocalStorage<BusyPorts>();
+
+/**
+ * @internal For the CLI. Inside fn, portOwners() answers "free" for ports of
+ * that protocol that are not in `busy`, without a lookup. Ports in `busy` are
+ * still looked up fresh, so pids always come from a current read. Scoped to
+ * fn's async context, so other callers never see it.
+ */
+export function withBusyPorts<T>(hint: BusyPorts, fn: () => Promise<T>): Promise<T> {
+  return busyPorts.run(hint, fn);
+}
+
+async function fromWindows(port: number, protocol: Protocol): Promise<number[]> {
+  const out = await runPowerShell(windowsScript(port, protocol));
+  if (out !== undefined) return parsePidLines(out);
+  return parseNetstat(await netstatOutput(protocol), port, protocol);
 }
 
 /** Pids that listen on (TCP) or are bound to (UDP) a local port, lowest first. */
 export async function portOwners(port: number, protocol: Protocol): Promise<number[]> {
+  const hint = busyPorts.getStore();
+  if (hint && hint.protocol === protocol && !hint.busy.has(port)) return [];
   if (process.platform === 'win32') return fromWindows(port, protocol);
   if (process.platform === 'linux' || process.platform === 'android') {
     try {

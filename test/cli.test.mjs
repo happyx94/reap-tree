@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { main, parseArgs, expandPorts } from '../dist/esm/cli.js';
 import { pidsOnPort } from '../dist/esm/index.js';
 import { spawnTree, waitDead, cleanup, remember } from './helpers.mjs';
@@ -107,6 +108,44 @@ test('port: kills the listener', async () => {
   assert.equal(await main(['port', String(l.port)], c.io), 0);
   assert.match(c.out[0], new RegExp(`^port ${l.port}: killed .*${l.pid}`));
   assert.deepEqual(await waitDead([l.pid]), []);
+});
+
+async function freePorts(n) {
+  const servers = [];
+  for (let i = 0; i < n; i++) {
+    const s = createServer();
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    servers.push(s);
+  }
+  const ports = servers.map((s) => s.address().port);
+  await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+  return ports;
+}
+
+test('port with several ports kills the busy one and reports the free ones', async () => {
+  // more than 3 ports, so on Windows this goes through the one-call busy port list
+  const l = await listen();
+  const free = await freePorts(3);
+  const c = capture();
+  assert.equal(await main(['port', [l.port, ...free].join(',')], c.io), 0);
+  assert.equal(c.out.length, 4, c.out.join('\n'));
+  assert.ok(c.out.some((x) => new RegExp(`^port ${l.port}: killed .*${l.pid}`).test(x)), c.out.join('\n'));
+  for (const p of free) assert.ok(c.out.includes(`port ${p}: free`), c.out.join('\n'));
+  assert.deepEqual(await waitDead([l.pid]), []);
+});
+
+test('--group warns on Windows only, and not with -q', async () => {
+  for (const [platform, extra, want] of [
+    ['win32', [], true],
+    ['win32', ['-q'], false],
+    ['linux', [], false],
+  ]) {
+    const c = capture();
+    // only the warning matters here
+    await main(['list', NOPID, '--group', ...extra], c.io, platform);
+    const warned = c.err.some((l) => /--group has no effect on Windows/.test(l));
+    assert.equal(warned, want, `${platform} ${extra}: ${c.err.join('\n')}`);
+  }
 });
 
 test('pid refuses reap-tree itself and its parents', async () => {

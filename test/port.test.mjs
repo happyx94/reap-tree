@@ -4,7 +4,15 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { killPort, pidsOnPort } from '../dist/esm/index.js';
-import { parseLsofFields, parseNetstat, parseProcNet, parsePidLines } from '../dist/esm/ports.js';
+import {
+  parseLsofFields,
+  parseNetstat,
+  parseNetstatPorts,
+  parseProcNet,
+  parsePidLines,
+  windowsBusyPorts,
+  withBusyPorts,
+} from '../dist/esm/ports.js';
 import killPortCompat from '../dist/esm/compat/kill-port.js';
 import { waitDead, cleanup, remember } from './helpers.mjs';
 
@@ -160,4 +168,52 @@ test('parseLsofFields() keeps only sockets whose local port matches', () => {
 
 test('parsePidLines() keeps positive pids once', () => {
   assert.deepEqual(parsePidLines('12\r\n0\n12\n  7 \nfoo\n'), [7, 12]);
+});
+
+test('parseNetstatPorts() lists every listening or bound local port', () => {
+  const out = [
+    '  Proto  Local Address          Foreign Address        State           PID',
+    '  TCP    0.0.0.0:3000           0.0.0.0:0              LISTENING       4242',
+    '  TCP    127.0.0.1:51000        127.0.0.1:3000         ESTABLISHED     5151',
+    '  TCP    [::]:3001              [::]:0                 ABHÖREN         4243',
+    '  TCP    0.0.0.0:3002           0.0.0.0:0              EN ESCUCHA      4244',
+    '  UDP    0.0.0.0:5353           *:*                                    7171',
+  ].join('\r\n');
+  assert.deepEqual([...parseNetstatPorts(out, 'tcp')].sort(), [3000, 3001, 3002]);
+  assert.deepEqual([...parseNetstatPorts(out, 'udp')], [5353]);
+});
+
+test('the busy ports hint skips lookups only for ports it lists as free', async () => {
+  const l = await listen();
+  assert.deepEqual(await withBusyPorts({ protocol: 'tcp', busy: new Set() }, () => pidsOnPort(l.port)), []);
+  // another protocol is not affected
+  assert.deepEqual(await withBusyPorts({ protocol: 'udp', busy: new Set() }, () => pidsOnPort(l.port)), [l.pid]);
+  // a busy port is still looked up fresh
+  assert.deepEqual(await withBusyPorts({ protocol: 'tcp', busy: new Set([l.port]) }, () => pidsOnPort(l.port)), [
+    l.pid,
+  ]);
+  // calls outside the scope, even at the same time, never see the hint
+  const [inside, outside] = await Promise.all([
+    withBusyPorts({ protocol: 'tcp', busy: new Set() }, () => pidsOnPort(l.port)),
+    pidsOnPort(l.port),
+  ]);
+  assert.deepEqual(inside, []);
+  assert.deepEqual(outside, [l.pid]);
+  await killPort(l.port, { timeout: 5000 });
+});
+
+test('windowsBusyPorts() lists listening ports in one call (Windows only)', async () => {
+  if (process.platform !== 'win32') {
+    await assert.rejects(windowsBusyPorts('tcp'), { code: 'ENOTSUP' });
+    return;
+  }
+  const l = await listen();
+  const u = await listen('udp');
+  const free = await freePort();
+  const tcp = await windowsBusyPorts('tcp');
+  assert.ok(tcp.has(l.port));
+  assert.ok(!tcp.has(free));
+  assert.ok((await windowsBusyPorts('udp')).has(u.port));
+  await killPort(l.port, { timeout: 5000 });
+  await killPort(u.port, { timeout: 5000, protocol: 'udp' });
 });

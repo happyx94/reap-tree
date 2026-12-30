@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+- CLI on Windows: `reap-tree port` with more than 3 ports lists every busy port in one PowerShell call (or `netstat` if that fails) before it starts. Free ports skip their own lookup, so a wide range no longer starts PowerShell once per port. Busy ports are still looked up fresh right before the kill. A port that starts listening after that first call is reported as free.
+- CLI on Windows: `--group` now prints a warning on stderr, unless `-q` is given. Windows has no process groups, so the option still does nothing there.
+- The library API is unchanged.
+
 ## 0.5.0
 
 - New `reap-tree` command: `reap-tree port <port...>`, `reap-tree pid <pid...>` and `reap-tree list <pid>`. Ports can be lists or ranges, `--udp` matches UDP. It sends SIGTERM, waits up to 5 s (`--timeout`) and then SIGKILLs what is left; other signals such as HUP don't wait or escalate unless `--timeout` is given. `pid` refuses reap-tree itself and its parents. kill-port's `--port` and `--method` flags are accepted. A free port or a pid that is already gone is not an error; the exit code is 1 when something couldn't be killed and 2 for bad arguments. `--json`, `--quiet`, `--signal` and `--group` are there too. The README shows how to move a `kill-port` script over.

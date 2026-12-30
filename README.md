@@ -123,8 +123,9 @@ npx reap-tree list 4312             # just print the tree: pid, parent, name
 - It sends SIGTERM, waits up to 5 s for the whole tree to exit (`-t <ms>`) and then sends SIGKILL to what is left. `-s` picks the first signal, by name or number. Only TERM, INT, QUIT and KILL wait and escalate by default, so `-s HUP` reloads a server instead of killing it 5 s later. `-t 0` sends the signal and returns without checking anything.
 - `port` prints `free` for a free port and `pid` prints `not running` for a pid that is already gone. Neither is an error. The exit code is 1 if something could not be killed and 2 for bad arguments.
 - `pid` refuses reap-tree itself and its parents, such as `$PPID`.
-- `-q` prints errors only. `--json` prints one result per line on stdout, errors included. `--group` also kills the process group led by the pid (Unix only).
+- `-q` prints errors only. `--json` prints one result per line on stdout, errors included. `--group` also kills the process group led by the pid. It is Unix only. On Windows it does nothing and prints a warning, unless `-q` is given.
 - Up to 4 targets are handled at a time, and a single call takes at most 1024.
+- On Windows, with more than 3 ports, one PowerShell call (or `netstat` if that fails) lists every busy port first. Free ports then need no lookup of their own, so a wide range like `port 3000-3999` is fast. Busy ports are still looked up right before they are killed. A port that starts listening after that first call is reported as free.
 - On macOS and other systems that use `lsof`, a port held by another user reads as free unless you run as root.
 
 To move a script off `kill-port`, replace the command name: `kill-port 3000` becomes `reap-tree port 3000`, and `kill-port --port 3000,3001 --method udp` works as is after `reap-tree`. What changes:

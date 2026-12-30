@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { kill, killPort, listProcesses, listTree, type KillOptions, type Protocol, type Signal } from './index.js';
+import { windowsBusyPorts, withBusyPorts } from './ports.js';
 
 const USAGE = `Usage:
   reap-tree port <port...> [options]   kill what listens on each port, and its children
@@ -231,7 +232,11 @@ interface Io {
 }
 
 /** Runs the CLI and returns the exit code. */
-export async function main(argv: string[], io: Io = { out: console.log, err: console.error }): Promise<number> {
+export async function main(
+  argv: string[],
+  io: Io = { out: console.log, err: console.error },
+  platform: NodeJS.Platform = process.platform,
+): Promise<number> {
   let args: CliArgs;
   try {
     args = parseArgs(argv);
@@ -248,6 +253,10 @@ export async function main(argv: string[], io: Io = { out: console.log, err: con
   if (args.command === 'version') {
     io.out(version());
     return 0;
+  }
+
+  if (args.group && platform === 'win32' && !args.quiet) {
+    io.err('reap-tree: --group has no effect on Windows, which has no process groups');
   }
 
   if (args.command === 'list') {
@@ -288,36 +297,50 @@ export async function main(argv: string[], io: Io = { out: console.log, err: con
   if (args.group) options.group = true;
   let failed = false;
 
-  await eachLimited(args.targets, async (target) => {
-    try {
-      if (args.command === 'port') {
-        const r = await killPort(target, args.signal, { ...options, protocol: args.protocol });
-        if (args.json) io.out(JSON.stringify({ port: target, ok: true, ...r }));
-        else if (!args.quiet) {
-          io.out(
-            r.pids.length === 0
-              ? `port ${target}: free`
-              : `port ${target}: killed ${r.pids.join(', ')}${r.escalated.length ? ` (SIGKILL: ${r.escalated.join(', ')})` : ''}`,
-          );
+  const run = () =>
+    eachLimited(args.targets, async (target) => {
+      try {
+        if (args.command === 'port') {
+          const r = await killPort(target, args.signal, { ...options, protocol: args.protocol });
+          if (args.json) io.out(JSON.stringify({ port: target, ok: true, ...r }));
+          else if (!args.quiet) {
+            io.out(
+              r.pids.length === 0
+                ? `port ${target}: free`
+                : `port ${target}: killed ${r.pids.join(', ')}${r.escalated.length ? ` (SIGKILL: ${r.escalated.join(', ')})` : ''}`,
+            );
+          }
+        } else {
+          const r = await kill(target, args.signal, options);
+          if (args.json) io.out(JSON.stringify({ pid: target, ok: true, ...r }));
+          else if (!args.quiet) {
+            io.out(
+              r.pids.length === 0
+                ? `pid ${target}: not running`
+                : `pid ${target}: killed ${r.pids.join(', ')}${r.escalated.length ? ` (SIGKILL: ${r.escalated.join(', ')})` : ''}`,
+            );
+          }
         }
-      } else {
-        const r = await kill(target, args.signal, options);
-        if (args.json) io.out(JSON.stringify({ pid: target, ok: true, ...r }));
-        else if (!args.quiet) {
-          io.out(
-            r.pids.length === 0
-              ? `pid ${target}: not running`
-              : `pid ${target}: killed ${r.pids.join(', ')}${r.escalated.length ? ` (SIGKILL: ${r.escalated.join(', ')})` : ''}`,
-          );
-        }
+      } catch (err) {
+        failed = true;
+        const what = args.command === 'port' ? 'port' : 'pid';
+        const e = err as Error & { code?: string };
+        if (args.json) io.out(JSON.stringify({ [what]: target, ok: false, error: e.message, code: e.code }));
+        else io.err(`reap-tree: ${what} ${target}: ${e.message}`);
       }
-    } catch (err) {
-      failed = true;
-      const what = args.command === 'port' ? 'port' : 'pid';
-      const e = err as Error & { code?: string };
-      if (args.json) io.out(JSON.stringify({ [what]: target, ok: false, error: e.message, code: e.code }));
-      else io.err(`reap-tree: ${what} ${target}: ${e.message}`);
+    });
+
+  // Windows starts PowerShell for every lookup, which makes a wide range slow.
+  // One call lists every busy port; free ones then skip their own lookup.
+  let busy: Set<number> | undefined;
+  if (args.command === 'port' && args.targets.length > 3 && platform === 'win32') {
+    try {
+      busy = await windowsBusyPorts(args.protocol);
+    } catch {
+      // look each port up on its own
     }
-  });
+  }
+  if (busy) await withBusyPorts({ protocol: args.protocol, busy }, run);
+  else await run();
   return failed ? 1 : 0;
 }

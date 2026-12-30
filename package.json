@@ -1,6 +1,6 @@
 {
   "name": "reap-tree",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Kill a process and all of its descendants, or whatever holds a port. Zero dependencies. Drop-in replacement for tree-kill, ps-tree and kill-port.",
   "keywords": [
     "tree-kill",
