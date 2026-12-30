@@ -4,5 +4,9 @@
     "module": "CommonJS",
     "moduleResolution": "Node10",
     "outDir": "dist/cjs"
-  }
+  },
+  "exclude": [
+    "src/cli.ts",
+    "src/bin.ts"
+  ]
 }

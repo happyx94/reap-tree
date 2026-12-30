@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- New `reap-tree` command: `reap-tree port <port...>`, `reap-tree pid <pid...>` and `reap-tree list <pid>`. Ports can be lists or ranges, `--udp` matches UDP. It sends SIGTERM, waits up to 5 s (`--timeout`) and then SIGKILLs what is left; other signals such as HUP don't wait or escalate unless `--timeout` is given. `pid` refuses reap-tree itself and its parents. kill-port's `--port` and `--method` flags are accepted. A free port or a pid that is already gone is not an error; the exit code is 1 when something couldn't be killed and 2 for bad arguments. `--json`, `--quiet`, `--signal` and `--group` are there too. The README shows how to move a `kill-port` script over.
+- The library API is unchanged.
+
 ## 0.4.0
 
 - New `killPort(port, signal, options)`. Kills whatever listens on a local TCP port (or is bound to a UDP port with `protocol: 'udp'`) and everything it started, through `kill()`, so timeouts, escalation and the freeze work as usual. Resolves with `{ owners, pids, escalated }`; a free port resolves empty. Several owners are killed in parallel. Owners that are the calling process or one of its parents are skipped.

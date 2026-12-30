@@ -102,6 +102,36 @@ await killPort(5353, 'SIGKILL', { protocol: 'udp' });
 - Linux reads `/proc/net` and `/proc/<pid>/fd` and needs no tools. macOS and other Unix use `lsof`. Windows runs a fixed PowerShell script with `Get-NetTCPConnection` and `Get-NetUDPEndpoint`, or `netstat -ano` if those are missing. No shell command is ever built from your input.
 - Invalid ports (not an integer from 1 to 65535) reject with a `TypeError`.
 
+### Command line
+
+The package installs a `reap-tree` command, so a script can free its port before it starts:
+
+```json
+"scripts": {
+  "predev": "reap-tree port 3000",
+  "dev": "vite"
+}
+```
+
+```sh
+npx reap-tree port 3000 8080        # what listens there, and everything it started
+npx reap-tree port 3000-3005 --udp  # lists and ranges work, UDP too
+npx reap-tree pid 4312 -s SIGINT    # a process and its whole tree
+npx reap-tree list 4312             # just print the tree: pid, parent, name
+```
+
+- It sends SIGTERM, waits up to 5 s for the whole tree to exit (`-t <ms>`) and then sends SIGKILL to what is left. `-s` picks the first signal, by name or number. Only TERM, INT, QUIT and KILL wait and escalate by default, so `-s HUP` reloads a server instead of killing it 5 s later. `-t 0` sends the signal and returns without checking anything.
+- `port` prints `free` for a free port and `pid` prints `not running` for a pid that is already gone. Neither is an error. The exit code is 1 if something could not be killed and 2 for bad arguments.
+- `pid` refuses reap-tree itself and its parents, such as `$PPID`.
+- `-q` prints errors only. `--json` prints one result per line on stdout, errors included. `--group` also kills the process group led by the pid (Unix only).
+- Up to 4 targets are handled at a time, and a single call takes at most 1024.
+- On macOS and other systems that use `lsof`, a port held by another user reads as free unless you run as root.
+
+To move a script off `kill-port`, replace the command name: `kill-port 3000` becomes `reap-tree port 3000`, and `kill-port --port 3000,3001 --method udp` works as is after `reap-tree`. What changes:
+
+- kill-port sends SIGKILL to the process on the port right away. reap-tree sends SIGTERM first and also kills everything that process started. Add `-s SIGKILL -t 0` to skip the wait.
+- kill-port prints errors and always exits 0. reap-tree exits 1 when it can't kill something, for example another user's process, so a `predev` script will stop `dev`. Add `|| true` if you want the old behaviour.
+
 ## Moving from tree-kill, ps-tree or kill-port
 
 Change the import and keep your code:
