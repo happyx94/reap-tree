@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3
+
+- Linux: if `/proc` was mounted for another pid namespace than the caller's (for example `unshare --pid --fork` without `--mount-proc`), `kill()`, `killSync()`, `listTree()`, `listTreeSync()`, `listProcesses()`, `listProcessesSync()`, `killPort()` and `pidsOnPort()` now fail with a plain `Error` with `code: 'ENOTSUP'` before signalling anything. Before, every pid read from that `/proc` meant a different process: `kill()` found no children, signalled only the root and reported success, and could signal unrelated pids. `ps` and `lsof` read the same `/proc`, so there is no fallback. Detected from `/proc/self` and the `NSpid` line of `/proc/self/status`. `isAlive()` no longer reads such a `/proc`.
+- `reap-tree/compat/tree-kill` passes the error to its callback. Called without a callback, it becomes an unhandled rejection where it used to report success.
+- No API changes.
+
 ## 0.5.2
 
 - Windows: `taskkill` now has a time limit too (30 s), like `ps` and PowerShell. It runs when PowerShell can't list processes, and when the root is still alive after the SIGKILL escalation. In the first case a hung `taskkill` makes `kill()` reject with `HelperTimeoutError` instead of waiting forever. In the escalation step it becomes a `TreeKillError` for the root if the root then exits, or the usual "survived SIGKILL" error if it doesn't; that step can now run up to 30 s past `timeout` instead of without limit. `killSync()` uses the same limit, best effort as with its other helpers.

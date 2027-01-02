@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 
 export interface ProcessInfo {
@@ -235,6 +235,103 @@ export function currentStart(pid: number): number | null | undefined {
   return startReader(pid);
 }
 
+interface ProcSelfReaders {
+  /** readlink of /proc/self */
+  link: () => string;
+  /** content of /proc/self/status */
+  status: () => string;
+  /** entry names in /proc */
+  entries: () => string[];
+}
+
+const defaultReaders: ProcSelfReaders = {
+  link: () => readlinkSync('/proc/self'),
+  status: () => readFileSync('/proc/self/status', 'utf8'),
+  entries: () => readdirSync('/proc'),
+};
+
+let readers: ProcSelfReaders = defaultReaders;
+
+/** Internal, for tests: replace some of the /proc/self readers. Pass nothing to restore them. */
+export function _setProcSelfReaders(fns?: Partial<ProcSelfReaders>): void {
+  readers = { ...defaultReaders, ...fns };
+  foreignCache = undefined;
+}
+
+function foreignProcError(seen: string): Error {
+  return Object.assign(
+    new Error(
+      `/proc belongs to another pid namespace (${seen}), so process ids read from it are wrong here. Mount a /proc for this namespace, for example with unshare --mount-proc or mount -t proc proc /proc inside it.`,
+    ),
+    { code: 'ENOTSUP' },
+  );
+}
+
+/** The reason /proc belongs to another pid namespace, or undefined if it is ours or can't be told. */
+function foreignProc(): string | undefined {
+  let link: string;
+  try {
+    link = readers.link();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    // /proc/self is missing both when /proc is not mounted and when this
+    // process has no pid in the namespace /proc belongs to.
+    try {
+      if (readers.entries().some((e) => /^\d+$/.test(e))) return 'it does not list this process';
+    } catch {
+      // no /proc at all
+    }
+    return undefined;
+  }
+  if (link !== String(process.pid)) return `it shows this process as pid ${link}, not ${process.pid}`;
+  // Equal numbers can still come from a parent namespace's /proc. NSpid (Linux
+  // 4.1+) has one id per namespace level, from the one /proc belongs to down
+  // to ours, so exactly one id means /proc is ours.
+  let status: string;
+  try {
+    status = readers.status();
+  } catch {
+    return undefined;
+  }
+  const m = /^NSpid:[ \t]*(.*)$/m.exec(status);
+  if (!m) return undefined;
+  const ids = m[1]!.trim().split(/\s+/);
+  if (ids.length !== 1 || ids[0] !== String(process.pid)) return `it sees this process through ${ids.length} pid namespace levels (NSpid ${ids.join(' ')})`;
+  return undefined;
+}
+
+/**
+ * Linux only. Throws (code ENOTSUP) if /proc was mounted for another pid
+ * namespace than the one this process runs in, for example after
+ * `unshare --pid --fork` without `--mount-proc`. Every pid read from such a
+ * /proc, directly or through ps or lsof, means a different process here, so
+ * signalling them would miss the real tree or hit the wrong processes.
+ * Returns quietly when /proc is missing or unreadable.
+ */
+export function assertOwnProc(): void {
+  const seen = foreignProc();
+  if (seen !== undefined) throw foreignProcError(seen);
+}
+
+let foreignCache: { value: boolean; at: number } | undefined;
+
+/**
+ * Linux only: true if /proc belongs to another pid namespace. Never throws.
+ * Cached for a second, since isAlive() calls it on every poll.
+ */
+export function procIsForeign(): boolean {
+  const now = Date.now();
+  if (foreignCache && now - foreignCache.at < 1000 && now >= foreignCache.at) return foreignCache.value;
+  let value = false;
+  try {
+    value = foreignProc() !== undefined;
+  } catch {
+    // keep false
+  }
+  foreignCache = { value, at: now };
+  return value;
+}
+
 async function fromProc(): Promise<Snapshot> {
   const entries = await readdir('/proc');
   const list: RawProcess[] = [];
@@ -458,6 +555,7 @@ export function sameStart(was: number | undefined, now: RawProcess | undefined):
 export async function snapshot(): Promise<Snapshot> {
   if (process.platform === 'win32') return fromPowerShell();
   if (process.platform === 'linux' || process.platform === 'android') {
+    assertOwnProc();
     try {
       return await fromProc();
     } catch {
@@ -493,6 +591,7 @@ export function procWorks(): boolean {
 export function snapshotSync(): Snapshot {
   if (process.platform === 'win32') return fromPowerShellSync();
   if (process.platform === 'linux' || process.platform === 'android') {
+    assertOwnProc();
     try {
       return fromProcSync();
     } catch {

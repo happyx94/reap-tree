@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { readdir, readFile, readlink } from 'node:fs/promises';
-import { HelperTimeoutError } from './processes.js';
+import { assertOwnProc, HelperTimeoutError } from './processes.js';
 
 export type Protocol = 'tcp' | 'udp';
 
@@ -324,6 +324,8 @@ export async function portOwners(port: number, protocol: Protocol): Promise<numb
   if (hint && hint.protocol === protocol && !hint.busy.has(port)) return [];
   if (process.platform === 'win32') return fromWindows(port, protocol);
   if (process.platform === 'linux' || process.platform === 'android') {
+    // lsof reads the same /proc, so there is no fallback for this
+    assertOwnProc();
     try {
       return await fromProc(port, protocol);
     } catch (err) {

@@ -2,6 +2,7 @@ import { constants } from 'node:os';
 import { readFileSync } from 'node:fs';
 import {
   currentStart,
+  procIsForeign,
   descendants,
   groupMembers,
   HelperTimeoutError,
@@ -167,7 +168,8 @@ function driveSync<T>(steps: Steps<T>): T {
 }
 
 function isZombie(pid: number): boolean {
-  if (!IS_LINUX) return false;
+  // a /proc from another pid namespace describes some other process
+  if (!IS_LINUX || procIsForeign()) return false;
   try {
     const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return text.slice(text.lastIndexOf(')') + 2, text.lastIndexOf(')') + 3) === 'Z';

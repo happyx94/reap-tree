@@ -51,7 +51,7 @@ A pid that is already gone resolves with empty arrays. If some processes could n
 
 `listProcesses()` resolves to every process the current user can see.
 
-Invalid pids (not a positive integer) reject with a `TypeError` before anything runs. Nothing is ever passed through a shell.
+Invalid pids (not a positive integer) reject with a `TypeError` before anything runs. On Linux, a `/proc` that belongs to another pid namespace makes every call reject with a plain `Error` with `code: 'ENOTSUP'`, see [How it works](#how-it-works). Nothing is ever passed through a shell.
 
 ### Sync versions
 
@@ -165,6 +165,7 @@ Differences from the originals:
 ## How it works
 
 - Linux: reads `/proc`, so it works on Alpine and other busybox systems where `ps` options differ. Falls back to `ps` if `/proc` is not readable.
+- Linux, inside a pid namespace: `/proc` must be mounted for that namespace. If it belongs to another one (for example after `unshare --pid --fork` without `--mount-proc`), every pid in it means a different process here, and `ps` and `lsof` read the same `/proc`. So `kill`, `listTree`, `listProcesses`, their sync versions, `killPort` and `pidsOnPort` fail with a plain `Error` with `code: 'ENOTSUP'` before signalling anything, instead of killing only the root or hitting the wrong pids. `isAlive` ignores such a `/proc`.
 - macOS and other Unix: `ps -A -o pid,ppid,pgid,stat,lstart,comm`, with the older columns as fallback.
 - Windows: PowerShell `Get-CimInstance Win32_Process`. If PowerShell is missing, fails or times out, `kill` falls back to `taskkill /T /F`, with a 30 s time limit.
 
