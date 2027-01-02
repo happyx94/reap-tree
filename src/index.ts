@@ -1,5 +1,4 @@
 import { constants } from 'node:os';
-import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   currentStart,
@@ -10,6 +9,8 @@ import {
   sameStart,
   snapshot,
   snapshotSync,
+  taskkill,
+  taskkillSync,
   type ProcessInfo,
   type RawProcess,
   type Snapshot,
@@ -406,27 +407,6 @@ function* freezeTree(
     throw err;
   }
   return { order: tree.reverse(), stopped };
-}
-
-function taskkill(pid: number): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, (err) => {
-      if (!err) return resolve(true);
-      // 128: process not found
-      if ((err as { code?: unknown }).code === 128) return resolve(false);
-      reject(err);
-    });
-  });
-}
-
-function taskkillSync(pid: number): boolean {
-  try {
-    execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    return true;
-  } catch (err) {
-    if ((err as { status?: unknown }).status === 128) return false;
-    throw err;
-  }
 }
 
 /**

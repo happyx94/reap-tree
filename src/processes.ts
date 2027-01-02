@@ -58,8 +58,8 @@ export function _resetPsColumns(): void {
 const POWERSHELL_TIMEOUT_MS = 60_000;
 
 /**
- * The process list helper (ps, PowerShell) did not finish in time. Code
- * ETIMEDOUT, like TreeKillError's timeout; check the class to tell them apart.
+ * A helper (ps, PowerShell, taskkill) did not finish in time. Code ETIMEDOUT,
+ * like TreeKillError's timeout; check the class to tell them apart.
  */
 export class HelperTimeoutError extends Error {
   readonly code = 'ETIMEDOUT';
@@ -144,6 +144,50 @@ export function runSync(
     });
   }
   return { stdout: String(r.stdout), pid: r.pid };
+}
+
+const TASKKILL_TIMEOUT_MS = 30_000;
+type TaskkillCommand = { file: string; args: (pid: number) => string[]; timeoutMs: number };
+const DEFAULT_TASKKILL: TaskkillCommand = {
+  file: 'taskkill.exe',
+  args: (pid) => ['/PID', String(pid), '/T', '/F'],
+  timeoutMs: TASKKILL_TIMEOUT_MS,
+};
+let taskkillCmd: TaskkillCommand = DEFAULT_TASKKILL;
+
+/**
+ * Internal, for tests: run another command in place of taskkill. No argument
+ * restores it. Not exported from the package.
+ */
+export function _setTaskkill(cmd?: { file: string; args: (pid: number) => string[]; timeoutMs?: number }): void {
+  taskkillCmd = cmd ? { ...cmd, timeoutMs: cmd.timeoutMs ?? TASKKILL_TIMEOUT_MS } : DEFAULT_TASKKILL;
+}
+
+/**
+ * `taskkill /T /F` on Windows. Resolves false when the process was not found
+ * (exit code 128). Has the same kind of time limit as the process list helpers:
+ * rejects with HelperTimeoutError after 30 s instead of waiting forever. The
+ * /T walk may be cut off partway then, so part of the tree can be gone.
+ */
+export async function taskkill(pid: number): Promise<boolean> {
+  try {
+    await run(taskkillCmd.file, taskkillCmd.args(pid), taskkillCmd.timeoutMs);
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 128) return false;
+    throw err;
+  }
+}
+
+/** Blocking version of taskkill(). The limit is best effort, as with runSync(). */
+export function taskkillSync(pid: number): boolean {
+  try {
+    runSync(taskkillCmd.file, taskkillCmd.args(pid), taskkillCmd.timeoutMs);
+    return true;
+  } catch (err) {
+    if ((err as { status?: unknown }).status === 128) return false;
+    throw err;
+  }
 }
 
 /** Parse the content of /proc/<pid>/stat. The comm field may contain spaces and parens. */

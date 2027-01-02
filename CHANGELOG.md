@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- Windows: `taskkill` now has a time limit too (30 s), like `ps` and PowerShell. It runs when PowerShell can't list processes, and when the root is still alive after the SIGKILL escalation. In the first case a hung `taskkill` makes `kill()` reject with `HelperTimeoutError` instead of waiting forever. In the escalation step it becomes a `TreeKillError` for the root if the root then exits, or the usual "survived SIGKILL" error if it doesn't; that step can now run up to 30 s past `timeout` instead of without limit. `killSync()` uses the same limit, best effort as with its other helpers.
+- The library API is unchanged.
+
 ## 0.5.1
 
 - CLI on Windows: `reap-tree port` with more than 3 ports lists every busy port in one PowerShell call (or `netstat` if that fails) before it starts. Free ports skip their own lookup, so a wide range no longer starts PowerShell once per port. Busy ports are still looked up fresh right before the kill. A port that starts listening after that first call is reported as free.
